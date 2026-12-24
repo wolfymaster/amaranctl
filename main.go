@@ -27,6 +27,7 @@ Usage:
   amaranctl off [TARGET]                     turn light(s) off
   amaranctl toggle [TARGET]                  flip light(s); mixed on/off turns all off
   amaranctl status [TARGET]                  show what each light is doing
+  amaranctl brightness N|+N|-N [TARGET]      set or step brightness, 0-100%
   amaranctl lights                           list lights imported by setup
   amaranctl scan                             list nearby mesh lights
 
@@ -64,6 +65,8 @@ func run(cmd string, args []string, timeout time.Duration) error {
 		return cmdOnOff(cmd == "on", args, timeout)
 	case "status", "toggle":
 		return cmdQuery(cmd, args, timeout)
+	case "brightness":
+		return cmdBrightness(args, timeout)
 	case "lights":
 		c, path, err := loadConfig()
 		if err != nil {

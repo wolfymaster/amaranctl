@@ -31,6 +31,8 @@ amaranctl on              # all lights (mesh "All" group)
 amaranctl off
 amaranctl toggle          # flip; if some are on and some off, all go off
 amaranctl status          # e.g. "c300d: on, 40%, 5600K"
+amaranctl brightness 40   # set brightness to 40%
+amaranctl brightness -10 c300d  # 10 points dimmer than it is now
 amaranctl on c300d        # lights whose name/key contains "c300d"
 amaranctl lights          # what setup imported
 amaranctl scan            # nearby mesh proxies, yours flagged
@@ -40,6 +42,18 @@ amaranctl -timeout 15s on # scan longer if the light is far away
 
 If it can't connect, quit amaran Desktop first. While it holds the light's
 Bluetooth link, the light may stop advertising.
+
+### Brightness
+
+`brightness N` sets 0-100%, with at most one decimal. `+N` and `-N` step each
+light from its own current level, stopping at 0 and 100. No power command is
+sent.
+
+Steps need a status reply from the light. One that doesn't answer is left alone
+and the command exits non-zero.
+
+The brightness command (`cmd_type 0x8F`) has not been verified on hardware yet.
+Check the result with `amaranctl status`.
 
 ## How it works
 

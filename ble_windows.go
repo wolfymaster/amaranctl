@@ -413,16 +413,25 @@ func withProxy(c *config, saveSeq func(uint32) error, block uint32, scanTimeout 
 
 // sendOnOff sends the Telink on/off command to each destination address.
 func sendOnOff(c *config, saveSeq func(uint32) error, dsts []uint16, on bool, scanTimeout time.Duration) error {
+	var cmds []command
+	for _, dst := range dsts {
+		cmds = append(cmds, command{dst, telinkOnOff(on)})
+	}
+	return sendCommands(c, saveSeq, cmds, scanTimeout)
+}
+
+// sendCommands sends each command to its destination over one connection.
+func sendCommands(c *config, saveSeq func(uint32) error, cmds []command, scanTimeout time.Duration) error {
 	const retries = 3
-	block := uint32(2 + retries*len(dsts))
+	block := uint32(2 + retries*len(cmds))
 	return withProxy(c, saveSeq, block, scanTimeout, func(p *proxyLink, k *meshKeys, seq func() uint32) error {
 		if err := p.handshake(k, c.Src, c.GroupAll, seq); err != nil {
 			return err
 		}
-		for _, dst := range dsts {
+		for _, cmd := range cmds {
 			for i := 0; i < retries; i++ {
-				debugf("-> dst=%#04x on=%v try %d/%d", dst, on, i+1, retries)
-				if err := p.write(k.accessPDU(seq(), c.Src, dst, p.ivIndex, opTelinkCmd, telinkOnOff(on))); err != nil {
+				debugf("-> dst=%#04x params %x try %d/%d", cmd.dst, cmd.params, i+1, retries)
+				if err := p.write(k.accessPDU(seq(), c.Src, cmd.dst, p.ivIndex, opTelinkCmd, cmd.params)); err != nil {
 					return err
 				}
 				time.Sleep(80 * time.Millisecond)
