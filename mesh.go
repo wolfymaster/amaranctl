@@ -339,19 +339,15 @@ type lightState struct {
 	Kelvin    int // CCT mode
 	GM        int // green/magenta -10..10 (CCT mode)
 	Hue, Sat  int // HSI mode
+
+	Unknown bool // the light replied, but not with a state we can read
+	Type    byte // cmd type of that reply
 }
 
 // decodeTelinkStatus reads a 10-byte status payload (bit layout from
 // R44VC0RP/amcli). ok is false for bad checksums and non-state replies.
 func decodeTelinkStatus(p []byte) (lightState, bool) {
-	if len(p) != 10 {
-		return lightState{}, false
-	}
-	var sum byte
-	for _, b := range p[1:] {
-		sum += b
-	}
-	if sum != p[0] {
+	if !validChecksum(p) {
 		return lightState{}, false
 	}
 	low := binary.LittleEndian.Uint64(p)
@@ -377,8 +373,44 @@ func decodeTelinkStatus(p []byte) (lightState, bool) {
 	return s, true
 }
 
+// recordReply stores one fixture's status payload. An intact reply of a type we
+// can't read is noted, but never replaces a state; corrupt ones are ignored.
+func recordReply(states map[uint16]lightState, src uint16, p []byte) {
+	if s, ok := decodeTelinkStatus(p); ok {
+		states[src] = s
+		return
+	}
+	if _, seen := states[src]; seen || !validChecksum(p) {
+		return
+	}
+	states[src] = lightState{Unknown: true, Type: p[9] & 0x7F}
+}
+
+// answered counts the lights whose state we actually know.
+func answered(states map[uint16]lightState) (n int) {
+	for _, s := range states {
+		if !s.Unknown {
+			n++
+		}
+	}
+	return n
+}
+
+func validChecksum(p []byte) bool {
+	if len(p) != 10 {
+		return false
+	}
+	var sum byte
+	for _, b := range p[1:] {
+		sum += b
+	}
+	return sum == p[0]
+}
+
 func (s lightState) String() string {
 	switch {
+	case s.Unknown:
+		return fmt.Sprintf("unrecognised reply (type %#02x)", s.Type)
 	case !s.On:
 		return "off"
 	case s.HSI:

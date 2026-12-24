@@ -451,9 +451,9 @@ func queryStatus(c *config, saveSeq func(uint32) error, addrs []uint16, scanTime
 		if err := p.handshake(k, c.Src, c.GroupAll, seq, provisionerAddr); err != nil {
 			return err
 		}
-		for round := 1; round <= rounds && len(states) < len(wanted); round++ {
+		for round := 1; round <= rounds && answered(states) < len(wanted); round++ {
 			for _, dst := range addrs {
-				if _, ok := states[dst]; ok {
+				if s, ok := states[dst]; ok && !s.Unknown {
 					continue
 				}
 				debugf("-> dst=%#04x status request %d/%d", dst, round, rounds)
@@ -463,7 +463,7 @@ func queryStatus(c *config, saveSeq func(uint32) error, addrs []uint16, scanTime
 				time.Sleep(80 * time.Millisecond)
 			}
 			p.collectStatus(k, wanted, states, 1500*time.Millisecond)
-			if linkDown.Load() && len(states) < len(wanted) {
+			if linkDown.Load() && answered(states) < len(wanted) {
 				return errLinkDropped
 			}
 		}
@@ -476,19 +476,20 @@ func queryStatus(c *config, saveSeq func(uint32) error, addrs []uint16, scanTime
 // answered or the wait is over.
 func (p *proxyLink) collectStatus(k *meshKeys, wanted map[uint16]bool, states map[uint16]lightState, wait time.Duration) {
 	deadline := time.After(wait)
-	for len(states) < len(wanted) {
+	for answered(states) < len(wanted) {
 		select {
 		case pdu := <-p.inbound:
 			p.mu.Lock()
 			iv := p.ivIndex
 			p.mu.Unlock()
 			src, dst, access, ok := k.parseAccessPDU(pdu, iv)
-			if !ok || !wanted[src] || len(access) < 11 || access[0] != opTelinkCmd {
+			if !ok {
+				debugf("<- ignored, not a readable access message: %x", pdu)
 				continue
 			}
-			debugf("<- src=%#04x dst=%#04x payload %x", src, dst, access[1:])
-			if s, ok := decodeTelinkStatus(access[1:11]); ok {
-				states[src] = s
+			debugf("<- src=%#04x dst=%#04x access %x", src, dst, access)
+			if wanted[src] && len(access) >= 11 && access[0] == opTelinkCmd {
+				recordReply(states, src, access[1:11])
 			}
 		case <-deadline:
 			return

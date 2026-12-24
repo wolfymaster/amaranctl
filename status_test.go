@@ -87,3 +87,50 @@ func TestStatus(t *testing.T) {
 		t.Errorf("err %v", err)
 	}
 }
+
+func TestRecordReply(t *testing.T) {
+	states := map[uint16]lightState{}
+	other := statusPayload(1<<8, 0, 0x0A)
+	good := statusPayload(1<<8|uint64(560)<<52|uint64(10)<<45, 100, 0x82)
+
+	bad := append([]byte{}, good...)
+	bad[0]++
+	recordReply(states, 2, bad)
+	if len(states) != 0 {
+		t.Fatalf("corrupt reply recorded: %v", states)
+	}
+	recordReply(states, 2, other)
+	if got := states[2].String(); got != "unrecognised reply (type 0x0a)" || answered(states) != 0 {
+		t.Errorf("unrecognised: %q answered=%d", got, answered(states))
+	}
+	recordReply(states, 2, good)
+	recordReply(states, 2, other)
+	if got := states[2].String(); got != "on, 40%, 5600K" || answered(states) != 1 {
+		t.Errorf("good state: %q answered=%d", got, answered(states))
+	}
+}
+
+func TestUnrecognisedReplyIsLeftAlone(t *testing.T) {
+	states := map[uint16]lightState{2: {Unknown: true, Type: 0x0A}}
+	query := func([]uint16) (map[uint16]lightState, error) { return states, nil }
+	const wantOut = "c300d: unrecognised reply (type 0x0a)\nkey-60x: no reply\n"
+	const wantErr = "no reply from key-60x; unrecognised reply from c300d"
+
+	var sent []uint16
+	var toggled, shown strings.Builder
+	toggleErr := toggle(&toggled, testLights, query, func(d []uint16, _ bool) error { sent = d; return nil })
+	statusErr := status(&shown, testLights, query)
+	if sent != nil {
+		t.Errorf("switched %v", sent)
+	}
+	for name, got := range map[string]string{"toggle": toggled.String(), "status": shown.String()} {
+		if got != wantOut {
+			t.Errorf("%s out %q", name, got)
+		}
+	}
+	for _, err := range []error{toggleErr, statusErr} {
+		if err == nil || err.Error() != wantErr {
+			t.Errorf("err %v", err)
+		}
+	}
+}

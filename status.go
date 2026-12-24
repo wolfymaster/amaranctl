@@ -20,25 +20,37 @@ func addresses(lights []light) []uint16 {
 	return out
 }
 
-// silentError reports the lights that didn't answer, if any.
-func silentError(silent []light) error {
-	if len(silent) == 0 {
+// unreadError reports the lights whose state we couldn't get, if any.
+func unreadError(unread []light, states map[uint16]lightState) error {
+	var silent, unknown []string
+	for _, l := range unread {
+		if _, ok := states[l.Address]; ok {
+			unknown = append(unknown, l.Key)
+		} else {
+			silent = append(silent, l.Key)
+		}
+	}
+	var parts []string
+	if len(silent) > 0 {
+		parts = append(parts, "no reply from "+strings.Join(silent, ", "))
+	}
+	if len(unknown) > 0 {
+		parts = append(parts, "unrecognised reply from "+strings.Join(unknown, ", "))
+	}
+	if len(parts) == 0 {
 		return nil
 	}
-	var keys []string
-	for _, l := range silent {
-		keys = append(keys, l.Key)
-	}
-	return fmt.Errorf("no reply from %s", strings.Join(keys, ", "))
+	return errors.New(strings.Join(parts, "; "))
 }
 
-// toggleTargets decides what toggle should do: turn the lights that replied on
-// only if none of them is on, so a mixed set ends up all off.
+// toggleTargets decides what toggle should do: turn the lights whose state we
+// read on only if none of them is on, so a mixed set ends up all off. The rest
+// are returned as silent and left alone.
 func toggleTargets(lights []light, states map[uint16]lightState) (on bool, replied, silent []light) {
 	on = true
 	for _, l := range lights {
 		s, ok := states[l.Address]
-		if !ok {
+		if !ok || s.Unknown {
 			silent = append(silent, l)
 			continue
 		}
@@ -63,9 +75,12 @@ func status(w io.Writer, lights []light, query queryFunc) error {
 			fmt.Fprintf(w, "%s: no reply\n", l.Key)
 			continue
 		}
+		if s.Unknown {
+			silent = append(silent, l)
+		}
 		fmt.Fprintf(w, "%s: %s\n", l.Key, s)
 	}
-	return silentError(silent)
+	return unreadError(silent, states)
 }
 
 // toggle reads the state once and then sends an explicit on or off, so that a
@@ -83,15 +98,19 @@ func toggle(w io.Writer, lights []light, query queryFunc, send sendFunc) error {
 	}
 	for _, l := range lights {
 		state := "no reply"
-		if _, ok := states[l.Address]; ok {
-			state = "off"
-			if on {
+		if s, ok := states[l.Address]; ok {
+			switch {
+			case s.Unknown:
+				state = s.String()
+			case on:
 				state = "on"
+			default:
+				state = "off"
 			}
 		}
 		fmt.Fprintf(w, "%s: %s\n", l.Key, state)
 	}
-	return silentError(silent)
+	return unreadError(silent, states)
 }
 
 // targetLights resolves TARGET like resolveTargets, but always to individual
