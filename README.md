@@ -29,6 +29,8 @@ Re-run it after pairing new lights in the app.
 ```
 amaranctl on              # all lights (mesh "All" group)
 amaranctl off
+amaranctl toggle          # flip; if some are on and some off, all go off
+amaranctl status          # e.g. "c300d: on, 40%, 5600K"
 amaranctl on c300d        # lights whose name/key contains "c300d"
 amaranctl lights          # what setup imported
 amaranctl scan            # nearby mesh proxies, yours flagged
@@ -54,6 +56,15 @@ The fixtures run a Telink Bluetooth SIG Mesh. amaranctl:
 
 Generic OnOff exists on the fixtures but isn't wired to the LEDs; opcode `0x26`
 is what amaran's own SDK sends.
+
+### Status
+
+`status` and `toggle` send each light a status request (opcode `0x26`,
+`cmd_type 0x0E`). Fixtures address the reply to `0x0001`, whoever asked, so
+amaranctl adds that address to the proxy filter and decrypts the relayed reply.
+`toggle` leaves a light alone if it doesn't reply. Both commands then exit
+non-zero. If there are never any replies, run with `-v` to see the traffic, or
+try `setup --src 0x0001`.
 
 ### Source address and sequence numbers
 
