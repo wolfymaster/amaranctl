@@ -16,6 +16,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
+	"fmt"
 )
 
 const (
@@ -133,6 +134,21 @@ func ccmEncrypt(key, nonce, plaintext []byte, micLen int) []byte {
 	return out
 }
 
+// ccmDecrypt reverses ccmEncrypt, returning ok=false if the MIC is wrong.
+func ccmDecrypt(key, nonce, data []byte, micLen int) ([]byte, bool) {
+	n := len(data) - micLen
+	if n < 0 {
+		return nil, false
+	}
+	// CTR mode is its own inverse; re-encrypting then checks the MIC.
+	plain := ccmEncrypt(key, nonce, data[:n], micLen)[:n]
+	want := ccmEncrypt(key, nonce, plain, micLen)[n:]
+	if subtle.ConstantTimeCompare(want, data[n:]) != 1 {
+		return nil, false
+	}
+	return plain, true
+}
+
 // ─── Key derivation (Mesh Profile §3.8.2) ──────────────────────────────────
 
 func s1(m []byte) []byte { return aesCMAC(make([]byte, 16), m) }
@@ -231,6 +247,42 @@ func (k *meshKeys) proxyConfigPDU(seq uint32, src uint16, iv uint32, opcode byte
 	return k.obfuscateAndWrap(proxyTypeProxyConfig, 1, 0, seq, src, iv, enc)
 }
 
+// parseAccessPDU is the inverse of accessPDU. It accepts only unsegmented,
+// app-key encrypted access messages on our network. iv is the current IV
+// index; a PDU sent under the previous one is recognised by its IVI bit.
+func (k *meshKeys) parseAccessPDU(pdu []byte, iv uint32) (src, dst uint16, access []byte, ok bool) {
+	// type, IVI|NID, 6 obfuscated header bytes, then at least DST + NetMIC.
+	if len(pdu) < 15 || pdu[0]&0x3F != proxyTypeNetwork || pdu[1]&0x7F != k.nid {
+		return
+	}
+	if uint32(pdu[1]>>7) != iv&1 {
+		if iv == 0 {
+			return
+		}
+		iv--
+	}
+	enc := pdu[8:]
+	hdr := make([]byte, 6)
+	subtle.XORBytes(hdr, pdu[2:8], aesECB(k.privKey, cat(make([]byte, 5), be32(iv), enc[:7]))[:6])
+	if hdr[0]&0x80 != 0 { // control message, not access
+		return
+	}
+	seq := uint32(hdr[1])<<16 | uint32(hdr[2])<<8 | uint32(hdr[3])
+	from := binary.BigEndian.Uint16(hdr[4:])
+
+	plain, good := ccmDecrypt(k.encKey, netNonce(0, hdr[0]&0x7F, seq, from, iv), enc, 4)
+	// DST, then a lower transport byte with SEG=0, AKF=1 and our AID.
+	if !good || len(plain) < 3 || plain[2] != 0x40|k.aid {
+		return
+	}
+	to := binary.BigEndian.Uint16(plain)
+	access, good = ccmDecrypt(k.appKey, appNonce(seq, from, to, iv), plain[3:], 4)
+	if !good {
+		return 0, 0, nil, false
+	}
+	return from, to, access, true
+}
+
 // segmentProxyPDU splits a proxy PDU to fit the link's ATT payload using
 // Proxy SAR (Mesh Profile §6.3.1). A PDU that fits is returned unchanged.
 func segmentProxyPDU(pdu []byte, maxLen int) [][]byte {
@@ -270,6 +322,105 @@ func telinkOnOff(on bool) []byte {
 	}
 	p[0] = sum
 	return p
+}
+
+// telinkStatusRequest asks a fixture for its state (cmd_type 0x0E). The
+// reply is addressed to the provisioner (0x0001), not to the sender.
+func telinkStatusRequest() []byte {
+	p := make([]byte, 10)
+	p[0], p[9] = 0x0E, 0x0E
+	return p
+}
+
+// lightState is a fixture's decoded status reply.
+type lightState struct {
+	On, HSI   bool
+	Intensity int // 0..1000
+	Kelvin    int // CCT mode
+	GM        int // green/magenta -10..10 (CCT mode)
+	Hue, Sat  int // HSI mode
+
+	Unknown bool // the light replied, but not with a state we can read
+	Type    byte // cmd type of that reply
+}
+
+// decodeTelinkStatus reads a 10-byte status payload (bit layout from
+// R44VC0RP/amcli). ok is false for bad checksums and non-state replies.
+func decodeTelinkStatus(p []byte) (lightState, bool) {
+	if !validChecksum(p) {
+		return lightState{}, false
+	}
+	low := binary.LittleEndian.Uint64(p)
+	s := lightState{
+		On:        low>>8&1 == 1,
+		Intensity: min(int(p[8])<<2|int(p[7])>>6, 1000),
+	}
+	switch p[9] & 0x7F {
+	case 0x02: // CCT
+		cct := int(low >> 52 & 0x3FF) // kelvin/10
+		if low>>42&1 == 1 {
+			cct += 1000
+		}
+		s.Kelvin = cct * 10
+		s.GM = max(-10, min(10, int(low>>45&0x7F)-10))
+	case 0x01: // HSI
+		s.HSI = true
+		s.Sat = min(int(p[6]&0x1F)<<2|int(p[5]>>6), 100)
+		s.Hue = min(int(p[7]&0x3F)<<3|int(p[6]>>5), 360)
+	default:
+		return lightState{}, false
+	}
+	return s, true
+}
+
+// recordReply stores one fixture's status payload. An intact reply of a type we
+// can't read is noted, but never replaces a state; corrupt ones are ignored.
+func recordReply(states map[uint16]lightState, src uint16, p []byte) {
+	if s, ok := decodeTelinkStatus(p); ok {
+		states[src] = s
+		return
+	}
+	if _, seen := states[src]; seen || !validChecksum(p) {
+		return
+	}
+	states[src] = lightState{Unknown: true, Type: p[9] & 0x7F}
+}
+
+// answered counts the lights whose state we actually know.
+func answered(states map[uint16]lightState) (n int) {
+	for _, s := range states {
+		if !s.Unknown {
+			n++
+		}
+	}
+	return n
+}
+
+func validChecksum(p []byte) bool {
+	if len(p) != 10 {
+		return false
+	}
+	var sum byte
+	for _, b := range p[1:] {
+		sum += b
+	}
+	return sum == p[0]
+}
+
+func (s lightState) String() string {
+	switch {
+	case s.Unknown:
+		return fmt.Sprintf("unrecognised reply (type %#02x)", s.Type)
+	case !s.On:
+		return "off"
+	case s.HSI:
+		return fmt.Sprintf("on, %g%%, hue %d, sat %d", float64(s.Intensity)/10, s.Hue, s.Sat)
+	}
+	out := fmt.Sprintf("on, %g%%, %dK", float64(s.Intensity)/10, s.Kelvin)
+	if s.GM != 0 {
+		out += fmt.Sprintf(", gm%+d", s.GM)
+	}
+	return out
 }
 
 // ─── Inbound: Secure Network Beacon ────────────────────────────────────────

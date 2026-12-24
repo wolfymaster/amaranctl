@@ -169,3 +169,93 @@ func TestParseColumnNames(t *testing.T) {
 		}
 	}
 }
+
+func TestTelinkStatusRequest(t *testing.T) {
+	if got := hex.EncodeToString(telinkStatusRequest()); got != "0e00000000000000000e" {
+		t.Errorf("got %s", got)
+	}
+}
+
+// statusPayload packs fields the way decode_status in R44VC0RP/amcli reads them.
+func statusPayload(low uint64, b8, b9 byte) []byte {
+	p := make([]byte, 10)
+	for i := 0; i < 8; i++ {
+		p[i] = byte(low >> (8 * i))
+	}
+	p[8], p[9] = b8, b9
+	p[0] = 0
+	for _, b := range p[1:] {
+		p[0] += b
+	}
+	return p
+}
+
+func TestDecodeStatus(t *testing.T) {
+	const on = uint64(1) << 8
+	cctLow := uint64(560)<<52 | uint64(10)<<45
+	hsiLow := uint64(80&3)<<46 | uint64((120&7)<<5|80>>2)<<48 | uint64(120>>3)<<56
+	cct := statusPayload(on|cctLow, 400>>2, 0x82)
+	badSum := append([]byte{}, cct...)
+	badSum[0]++
+
+	for name, tc := range map[string]struct {
+		p    []byte
+		want string // "" means not a state
+	}{
+		"cct":   {cct, "on, 40%, 5600K"},
+		"gm":    {statusPayload(on|uint64(560)<<52|uint64(13)<<45, 100, 0x82), "on, 40%, 5600K, gm+3"},
+		"high":  {statusPayload(on|uint64(24)<<52|uint64(1)<<42|uint64(10)<<45, 100, 0x82), "on, 40%, 10240K"},
+		"hsi":   {statusPayload(on|hsiLow, 500>>2, 0x81), "on, 50%, hue 120, sat 80"},
+		"off":   {statusPayload(cctLow, 400>>2, 0x82), "off"},
+		"sum":   {badSum, ""},
+		"short": {cct[:9], ""},
+		"other": {statusPayload(on, 0, 0x0A), ""},
+	} {
+		s, ok := decodeTelinkStatus(tc.p)
+		got := ""
+		if ok {
+			got = s.String()
+		}
+		if got != tc.want {
+			t.Errorf("%s: got %q want %q", name, got, tc.want)
+		}
+	}
+}
+
+func TestParseAccessPDU(t *testing.T) {
+	netKey := unhex(t, "0D8094267D3F4EA5B06B324C8C0AD926")
+	appKey := unhex(t, "AB1C91DC421149FF87694B05A236F214")
+	k, _ := newMeshKeys(netKey, appKey)
+	payload := telinkStatusRequest()
+	const iv = 0x12345
+	pdu := k.accessPDU(1234, 10, 0x0001, iv, opTelinkCmd, payload)
+
+	check := func(name string, p []byte) {
+		src, dst, access, ok := k.parseAccessPDU(p, iv)
+		if !ok || src != 10 || dst != 0x0001 || !bytes.Equal(access, cat([]byte{opTelinkCmd}, payload)) {
+			t.Errorf("%s: src=%d dst=%d access=%x ok=%v", name, src, dst, access, ok)
+		}
+	}
+	check("whole", pdu)
+
+	var r sarReassembler
+	var joined []byte
+	for _, seg := range segmentProxyPDU(pdu, 12) {
+		joined = r.feed(seg)
+	}
+	check("reassembled", joined)
+
+	bad := append([]byte{}, pdu...)
+	bad[len(bad)-1] ^= 1
+	if _, _, _, ok := k.parseAccessPDU(bad, iv); ok {
+		t.Error("accepted a corrupt PDU")
+	}
+	netKey[0] ^= 1
+	other, _ := newMeshKeys(netKey, appKey)
+	if _, _, _, ok := other.parseAccessPDU(pdu, iv); ok {
+		t.Error("accepted another mesh's PDU")
+	}
+	if _, _, _, ok := k.parseAccessPDU(pdu[:8], iv); ok {
+		t.Error("accepted a truncated PDU")
+	}
+}

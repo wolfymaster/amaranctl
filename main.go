@@ -1,4 +1,4 @@
-// amaranctl turns Sidus Mesh (Aputure / amaran) lights on and off over
+// amaranctl switches and queries Sidus Mesh (Aputure / amaran) lights over
 // Bluetooth, without the amaran Desktop app.
 package main
 
@@ -25,6 +25,8 @@ Usage:
   amaranctl setup [--db PATH] [--src ADDR]   import mesh keys from amaran Desktop (once)
   amaranctl on  [TARGET]                     turn light(s) on
   amaranctl off [TARGET]                     turn light(s) off
+  amaranctl toggle [TARGET]                  flip light(s); mixed on/off turns all off
+  amaranctl status [TARGET]                  show what each light is doing
   amaranctl lights                           list lights imported by setup
   amaranctl scan                             list nearby mesh lights
 
@@ -60,6 +62,8 @@ func run(cmd string, args []string, timeout time.Duration) error {
 		return cmdSetup(args)
 	case "on", "off":
 		return cmdOnOff(cmd == "on", args, timeout)
+	case "status", "toggle":
+		return cmdQuery(cmd, args, timeout)
 	case "lights":
 		c, path, err := loadConfig()
 		if err != nil {
@@ -135,6 +139,27 @@ func cmdSetup(args []string) error {
 		fmt.Printf("  %-20s  %s (mesh address %d)\n", l.Key, l.Name, l.Address)
 	}
 	return nil
+}
+
+func cmdQuery(cmd string, args []string, timeout time.Duration) error {
+	c, path, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	lights, err := c.targetLights(strings.Join(args, " "))
+	if err != nil {
+		return err
+	}
+	save := func(seq uint32) error { c.Seq = seq; return saveConfig(c, path) }
+	query := func(addrs []uint16) (map[uint16]lightState, error) {
+		return queryStatus(c, save, addrs, timeout)
+	}
+	if cmd == "status" {
+		return status(os.Stdout, lights, query)
+	}
+	return toggle(os.Stdout, lights, query, func(dsts []uint16, on bool) error {
+		return sendOnOff(c, save, dsts, on, timeout)
+	})
 }
 
 func cmdOnOff(on bool, args []string, timeout time.Duration) error {
