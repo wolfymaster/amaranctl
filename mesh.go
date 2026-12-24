@@ -324,6 +324,21 @@ func telinkOnOff(on bool) []byte {
 	return p
 }
 
+// telinkBrightness returns the 10-byte brightness payload (cmd_type 0x8F).
+// level is 0..1000; colour and power are not part of the message.
+func telinkBrightness(level int) []byte {
+	p := make([]byte, 10)
+	p[7] = byte(level&3) << 6
+	p[8] = byte(level >> 2)
+	p[9] = 0x8F
+	var sum byte
+	for _, b := range p[1:] {
+		sum += b
+	}
+	p[0] = sum
+	return p
+}
+
 // telinkStatusRequest asks a fixture for its state (cmd_type 0x0E). The
 // reply is addressed to the provisioner (0x0001), not to the sender.
 func telinkStatusRequest() []byte {
