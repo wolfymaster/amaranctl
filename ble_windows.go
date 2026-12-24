@@ -136,6 +136,7 @@ type proxyLink struct {
 	ivIndex    uint32
 	beaconSeen chan struct{}
 	cfgStatus  chan struct{}
+	inbound    chan []byte // network PDUs relayed to us by the proxy
 }
 
 func (p *proxyLink) onNotify(buf []byte) {
@@ -146,6 +147,11 @@ func (p *proxyLink) onNotify(buf []byte) {
 		return
 	}
 	switch pdu[0] & 0x3F {
+	case proxyTypeNetwork:
+		select {
+		case p.inbound <- append([]byte{}, pdu...):
+		default: // nobody is collecting replies, or we're flooded
+		}
 	case proxyTypeBeacon:
 		if nid, iv, ok := parseSecureBeacon(pdu); ok {
 			p.beaconNet, p.ivIndex = append([]byte{}, nid...), iv
@@ -200,7 +206,7 @@ func openProxy(adapter *bluetooth.Adapter, c candidate, k *meshKeys) (*proxyLink
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	p := &proxyLink{dev: dev, beaconSeen: make(chan struct{}, 1), cfgStatus: make(chan struct{}, 1)}
+	p := &proxyLink{dev: dev, beaconSeen: make(chan struct{}, 1), cfgStatus: make(chan struct{}, 1), inbound: make(chan []byte, 64)}
 
 	fail := func(err error) (*proxyLink, error) { closeLink(dev); return nil, err }
 
@@ -305,7 +311,7 @@ func discoverProxyService(dev bluetooth.Device) (bluetooth.DeviceService, error)
 
 // handshake configures the proxy filter so the fixture relays our PDUs:
 // Set Filter Type (whitelist) then Add Addresses. Mirrors the Telink SDK.
-func (p *proxyLink) handshake(k *meshKeys, src uint16, group uint16, seq func() uint32) error {
+func (p *proxyLink) handshake(k *meshKeys, src uint16, group uint16, seq func() uint32, extra ...uint16) error {
 	time.Sleep(500 * time.Millisecond)
 	debugf("-> proxy: set filter type = whitelist")
 	if err := p.write(k.proxyConfigPDU(seq(), src, p.ivIndex, proxyCfgSetFilterType, []byte{proxyFilterWhitelist})); err != nil {
@@ -316,6 +322,9 @@ func (p *proxyLink) handshake(k *meshKeys, src uint16, group uint16, seq func() 
 	case <-time.After(1500 * time.Millisecond):
 	}
 	addrs := cat(be16(src), be16(0xFFFF), be16(group))
+	for _, a := range extra {
+		addrs = append(addrs, be16(a)...)
+	}
 	debugf("-> proxy: add addresses")
 	if err := p.write(k.proxyConfigPDU(seq(), src, p.ivIndex, proxyCfgAddAddresses, addrs)); err != nil {
 		return err
@@ -324,9 +333,12 @@ func (p *proxyLink) handshake(k *meshKeys, src uint16, group uint16, seq func() 
 	return nil
 }
 
-// sendOnOff connects through the nearest proxy fixture and sends the Telink
-// on/off command to each destination address.
-func sendOnOff(c *config, saveSeq func(uint32) error, dsts []uint16, on bool, scanTimeout time.Duration) error {
+// withProxy reserves sequence numbers, connects through the nearest proxy
+// fixture and runs fn, retrying on other connections until fn succeeds. fn may
+// therefore run more than once. block is how many sequence numbers to reserve
+// at a time.
+func withProxy(c *config, saveSeq func(uint32) error, block uint32, scanTimeout time.Duration,
+	fn func(p *proxyLink, k *meshKeys, seq func() uint32) error) error {
 	k, err := c.keys()
 	if err != nil {
 		return err
@@ -334,8 +346,6 @@ func sendOnOff(c *config, saveSeq func(uint32) error, dsts []uint16, on bool, sc
 
 	// Reserve sequence numbers *before* sending, in blocks, so a crash can
 	// never cause a reused (replay-rejected) SEQ. Retries extend the block.
-	const retries = 3
-	block := uint32(2 + retries*len(dsts))
 	next := c.Seq
 	reserved := next
 	reserve := func() error {
@@ -377,8 +387,35 @@ func sendOnOff(c *config, saveSeq func(uint32) error, dsts []uint16, on bool, sc
 		return errors.New("no mesh lights found nearby; is the light powered and Bluetooth on?")
 	}
 
-	send := func(p *proxyLink) error {
-		defer closeLink(p.dev)
+	var errs []string
+	for _, cand := range cands {
+		const conns = 3
+		for try := 1; try <= conns; try++ {
+			debugf("trying %s %q (connection %d/%d)", cand.addr.String(), cand.name, try, conns)
+			p, err := openProxy(adapter, cand, k)
+			if err == nil {
+				err = fn(p, k, seq)
+				closeLink(p.dev)
+				if err == nil {
+					return nil
+				}
+			}
+			debugf("  %v", err)
+			errs = append(errs, fmt.Sprintf("%s (connection %d): %v", cand.addr.String(), try, err))
+			if strings.Contains(err.Error(), "different mesh") {
+				break // not ours; no point retrying
+			}
+			time.Sleep(time.Duration(try) * time.Second) // let Windows tear the old link down
+		}
+	}
+	return fmt.Errorf("could not reach the mesh:\n  %s", strings.Join(errs, "\n  "))
+}
+
+// sendOnOff sends the Telink on/off command to each destination address.
+func sendOnOff(c *config, saveSeq func(uint32) error, dsts []uint16, on bool, scanTimeout time.Duration) error {
+	const retries = 3
+	block := uint32(2 + retries*len(dsts))
+	return withProxy(c, saveSeq, block, scanTimeout, func(p *proxyLink, k *meshKeys, seq func() uint32) error {
 		if err := p.handshake(k, c.Src, c.GroupAll, seq); err != nil {
 			return err
 		}
@@ -393,28 +430,70 @@ func sendOnOff(c *config, saveSeq func(uint32) error, dsts []uint16, on bool, sc
 		}
 		time.Sleep(200 * time.Millisecond) // let queued writes go out
 		return nil
-	}
+	})
+}
 
-	var errs []string
-	for _, cand := range cands {
-		const conns = 3
-		for try := 1; try <= conns; try++ {
-			debugf("trying %s %q (connection %d/%d)", cand.addr.String(), cand.name, try, conns)
-			p, err := openProxy(adapter, cand, k)
-			if err == nil {
-				if err = send(p); err == nil {
-					return nil
+// Fixtures address status replies here (the app's provisioner address),
+// whoever asked, so the proxy filter has to let it through.
+const provisionerAddr = 0x0001
+
+// queryStatus asks each light (unicast address) for its state. A light that
+// doesn't answer is absent from the result.
+func queryStatus(c *config, saveSeq func(uint32) error, addrs []uint16, scanTimeout time.Duration) (map[uint16]lightState, error) {
+	const rounds = 3
+	states := map[uint16]lightState{}
+	wanted := map[uint16]bool{}
+	for _, a := range addrs {
+		wanted[a] = true
+	}
+	block := uint32(2 + rounds*len(addrs))
+	err := withProxy(c, saveSeq, block, scanTimeout, func(p *proxyLink, k *meshKeys, seq func() uint32) error {
+		if err := p.handshake(k, c.Src, c.GroupAll, seq, provisionerAddr); err != nil {
+			return err
+		}
+		for round := 1; round <= rounds && len(states) < len(wanted); round++ {
+			for _, dst := range addrs {
+				if _, ok := states[dst]; ok {
+					continue
 				}
+				debugf("-> dst=%#04x status request %d/%d", dst, round, rounds)
+				if err := p.write(k.accessPDU(seq(), c.Src, dst, p.ivIndex, opTelinkCmd, telinkStatusRequest())); err != nil {
+					return err
+				}
+				time.Sleep(80 * time.Millisecond)
 			}
-			debugf("  %v", err)
-			errs = append(errs, fmt.Sprintf("%s (connection %d): %v", cand.addr.String(), try, err))
-			if strings.Contains(err.Error(), "different mesh") {
-				break // not ours; no point retrying
+			p.collectStatus(k, wanted, states, 1500*time.Millisecond)
+			if linkDown.Load() && len(states) < len(wanted) {
+				return errLinkDropped
 			}
-			time.Sleep(time.Duration(try) * time.Second) // let Windows tear the old link down
+		}
+		return nil
+	})
+	return states, err
+}
+
+// collectStatus reads relayed PDUs into states until every wanted light has
+// answered or the wait is over.
+func (p *proxyLink) collectStatus(k *meshKeys, wanted map[uint16]bool, states map[uint16]lightState, wait time.Duration) {
+	deadline := time.After(wait)
+	for len(states) < len(wanted) {
+		select {
+		case pdu := <-p.inbound:
+			p.mu.Lock()
+			iv := p.ivIndex
+			p.mu.Unlock()
+			src, dst, access, ok := k.parseAccessPDU(pdu, iv)
+			if !ok || !wanted[src] || len(access) < 11 || access[0] != opTelinkCmd {
+				continue
+			}
+			debugf("<- src=%#04x dst=%#04x payload %x", src, dst, access[1:])
+			if s, ok := decodeTelinkStatus(access[1:11]); ok {
+				states[src] = s
+			}
+		case <-deadline:
+			return
 		}
 	}
-	return fmt.Errorf("could not reach the mesh:\n  %s", strings.Join(errs, "\n  "))
 }
 
 func scanAndPrint(c *config, timeout time.Duration) error {
