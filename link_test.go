@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -134,5 +137,27 @@ func TestReserveSeqExhausted(t *testing.T) {
 	save := func(uint32) error { t.Error("saved"); return nil }
 	if _, err := reserveSeq(0xFFFFFE, 2, save); err == nil {
 		t.Error("exhausted sequence space should error")
+	}
+}
+
+func TestReserveSeqSaveFailureWarns(t *testing.T) {
+	defer func(w io.Writer) { warnOut = w }(warnOut)
+	var warned bytes.Buffer
+	warnOut = &warned
+	saves := 0
+	seq, err := reserveSeq(10, 2, func(uint32) error {
+		if saves++; saves > 1 {
+			return errors.New("disk full")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		seq()
+	}
+	if !strings.Contains(warned.String(), "disk full") {
+		t.Errorf("warned %q", warned.String())
 	}
 }

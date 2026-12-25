@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"time"
 )
 
@@ -101,6 +103,9 @@ func collectStatus(l link, wanted map[uint16]bool, states map[uint16]lightState,
 	}
 }
 
+// warnOut gets the warnings shown even without -v.
+var warnOut io.Writer = os.Stderr
+
 // reserveSeq hands out mesh sequence numbers starting at next. They are
 // reserved (saved) *before* use, block at a time, so a crash can never cause a
 // reused (replay-rejected) SEQ.
@@ -119,7 +124,7 @@ func reserveSeq(next, block uint32, save func(uint32) error) (func() uint32, err
 	return func() uint32 {
 		if next >= reserved {
 			if err := reserve(); err != nil {
-				debugf("warning: %v", err)
+				fmt.Fprintf(warnOut, "amaranctl: warning: persist sequence number: %v\n", err)
 			}
 		}
 		s := next

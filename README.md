@@ -87,7 +87,7 @@ not also run directly. `-v` and `-timeout` on these commands don't change the
 running server.
 
 The server writes its port to `server.json` next to `config.json`, which is how
-the other commands find it. Run only one server.
+the other commands find it. A second server is refused, whatever its port.
 
 `setup` refuses to run while the server is up. `lights` and `scan` run as usual.
 

@@ -36,6 +36,9 @@ func cmdServe(args []string, scanTimeout time.Duration) error {
 		return err
 	}
 	defer l.Close()
+	if err := refuseSecondServer(l.Addr().(*net.TCPAddr).Port); err != nil {
+		return err
+	}
 
 	c, path, err := loadConfig()
 	if err != nil {
@@ -53,9 +56,27 @@ func cmdServe(args []string, scanTimeout time.Duration) error {
 	return serveOn(ctx, l, c, dial, os.Stdout)
 }
 
+// refuseSecondServer fails if a server is running on another port: two would
+// reserve sequence numbers from the same config. port is the one just bound,
+// which is not probed as nothing answers on it yet.
+func refuseSecondServer(port int) error {
+	other, err := serverPort()
+	if err != nil || other == port {
+		return err
+	}
+	_, running, err := findServer()
+	if err != nil {
+		return err
+	}
+	if running {
+		return fmt.Errorf("a server is already running on port %d", other)
+	}
+	return nil
+}
+
 // serveOn serves the API on l over a link kept up with dial, until ctx ends or
-// serving fails. The link is closed before it returns, unless a dial in
-// progress outlasts shutdownWait.
+// serving fails. The link is closed before it returns, unless a dial or a
+// request in progress outlasts both waits.
 func serveOn(ctx context.Context, l net.Listener, c *config, dial dialFunc, out io.Writer) error {
 	port := l.Addr().(*net.TCPAddr).Port
 	if err := writeServerFile(port); err != nil {

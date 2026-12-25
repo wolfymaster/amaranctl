@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -148,6 +149,32 @@ func TestServeStopDuringDial(t *testing.T) {
 	<-dialling
 	r.stop()
 	if err := r.wait(t); err != nil {
+		t.Error(err)
+	}
+}
+
+// Two servers would reserve sequence numbers from the same config.
+func TestServeRefusesSecondServer(t *testing.T) {
+	startServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, apiHealth{App: "amaranctl"})
+	}))
+	// no config exists, so a config error here would mean nothing was probed
+	err := cmdServe([]string{"--port", "0"}, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Errorf("err %v", err)
+	}
+}
+
+// server.json naming the port just bound must not make serve probe itself.
+func TestRefuseSecondServerOwnPort(t *testing.T) {
+	tempConfig(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	writePort(t, l.Addr())
+	if err := refuseSecondServer(l.Addr().(*net.TCPAddr).Port); err != nil {
 		t.Error(err)
 	}
 }

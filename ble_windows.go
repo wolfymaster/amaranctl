@@ -74,14 +74,9 @@ func scanProxies(adapter *bluetooth.Adapter, ourMACs map[string]bool, timeout ti
 	found := map[string]*candidate{}
 	gotOurs := make(chan struct{}, 1)
 
-	go func() {
-		select {
-		case <-gotOurs:
-			time.Sleep(300 * time.Millisecond) // brief grace for a stronger signal
-		case <-time.After(timeout):
-		}
-		_ = adapter.StopScan()
-	}()
+	// The grace after finding ours is for a stronger signal.
+	cancel := stopScanAfter(gotOurs, timeout, 300*time.Millisecond, func() { _ = adapter.StopScan() })
+	defer cancel()
 
 	err := adapter.Scan(func(_ *bluetooth.Adapter, r bluetooth.ScanResult) {
 		addr := strings.ToUpper(r.Address.String())
@@ -191,27 +186,17 @@ func (p *proxyLink) write(pdu []byte) error {
 	return nil
 }
 
-func withTimeout[T any](d time.Duration, fn func() (T, error)) (T, error) {
-	type res struct {
-		v   T
-		err error
-	}
-	ch := make(chan res, 1)
-	go func() { v, err := fn(); ch <- res{v, err} }()
-	select {
-	case r := <-ch:
-		return r.v, r.err
-	case <-time.After(d):
-		var zero T
-		return zero, fmt.Errorf("timed out after %s", d)
-	}
-}
-
 func openProxy(adapter *bluetooth.Adapter, c candidate, k *meshKeys) (*proxyLink, error) {
 	dialled.Store(c.addr.String())
 	linkDown.Store(false)
-	dev, err := withTimeout(15*time.Second, func() (bluetooth.Device, error) {
+	// A connection that completes after we've given up would keep the fixture
+	// to itself (MaintainConnection is set), so it is disconnected. Not with
+	// closeLink: linkDown is about a later link by then.
+	dev, err := withTimeoutLate(15*time.Second, func() (bluetooth.Device, error) {
 		return adapter.Connect(c.addr, bluetooth.ConnectionParams{ConnectionTimeout: bluetooth.NewDuration(10 * time.Second)})
+	}, func(late bluetooth.Device) {
+		debugf("disconnecting a connection that arrived too late")
+		_ = late.Disconnect()
 	})
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
