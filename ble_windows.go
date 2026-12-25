@@ -28,11 +28,13 @@ const telinkCompanyID = 0x0211
 // so after a drop the Device must not be used (or Disconnect()ed) again.
 var linkDown atomic.Bool
 
-var errLinkDropped = errors.New("fixture dropped the Bluetooth connection")
+// dialled is the address last connected to. A late disconnect event from an
+// earlier device must not mark the current link as down.
+var dialled atomic.Value // string
 
 func watchLink(adapter *bluetooth.Adapter) {
-	adapter.SetConnectHandler(func(_ bluetooth.Device, connected bool) {
-		if !connected {
+	adapter.SetConnectHandler(func(dev bluetooth.Device, connected bool) {
+		if addr, _ := dialled.Load().(string); !connected && dev.Address.String() == addr {
 			linkDown.Store(true)
 			debugf("<- link status: disconnected")
 		}
@@ -129,6 +131,7 @@ type proxyLink struct {
 	dev    bluetooth.Device
 	dataIn bluetooth.DeviceCharacteristic
 	maxLen int
+	k      *meshKeys
 
 	mu         sync.Mutex
 	sar        sarReassembler
@@ -136,7 +139,7 @@ type proxyLink struct {
 	ivIndex    uint32
 	beaconSeen chan struct{}
 	cfgStatus  chan struct{}
-	inbound    chan []byte // network PDUs relayed to us by the proxy
+	inbound    chan meshReply // access messages relayed to us by the proxy
 }
 
 func (p *proxyLink) onNotify(buf []byte) {
@@ -148,8 +151,14 @@ func (p *proxyLink) onNotify(buf []byte) {
 	}
 	switch pdu[0] & 0x3F {
 	case proxyTypeNetwork:
+		src, dst, access, ok := p.k.parseAccessPDU(pdu, p.ivIndex)
+		if !ok {
+			debugf("<- ignored, not a readable access message: %x", pdu)
+			return
+		}
+		debugf("<- src=%#04x dst=%#04x access %x", src, dst, access)
 		select {
-		case p.inbound <- append([]byte{}, pdu...):
+		case p.inbound <- meshReply{src, access}:
 		default: // nobody is collecting replies, or we're flooded
 		}
 	case proxyTypeBeacon:
@@ -199,6 +208,7 @@ func withTimeout[T any](d time.Duration, fn func() (T, error)) (T, error) {
 }
 
 func openProxy(adapter *bluetooth.Adapter, c candidate, k *meshKeys) (*proxyLink, error) {
+	dialled.Store(c.addr.String())
 	linkDown.Store(false)
 	dev, err := withTimeout(15*time.Second, func() (bluetooth.Device, error) {
 		return adapter.Connect(c.addr, bluetooth.ConnectionParams{ConnectionTimeout: bluetooth.NewDuration(10 * time.Second)})
@@ -206,7 +216,7 @@ func openProxy(adapter *bluetooth.Adapter, c candidate, k *meshKeys) (*proxyLink
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	p := &proxyLink{dev: dev, beaconSeen: make(chan struct{}, 1), cfgStatus: make(chan struct{}, 1), inbound: make(chan []byte, 64)}
+	p := &proxyLink{dev: dev, k: k, beaconSeen: make(chan struct{}, 1), cfgStatus: make(chan struct{}, 1), inbound: make(chan meshReply, 64)}
 
 	fail := func(err error) (*proxyLink, error) { closeLink(dev); return nil, err }
 
@@ -344,29 +354,9 @@ func withProxy(c *config, saveSeq func(uint32) error, block uint32, scanTimeout 
 		return err
 	}
 
-	// Reserve sequence numbers *before* sending, in blocks, so a crash can
-	// never cause a reused (replay-rejected) SEQ. Retries extend the block.
-	next := c.Seq
-	reserved := next
-	reserve := func() error {
-		if reserved+block >= 0xFFFFFF {
-			return errors.New("mesh sequence space exhausted")
-		}
-		reserved += block
-		return saveSeq(reserved)
-	}
-	if err := reserve(); err != nil {
-		return fmt.Errorf("persist sequence number: %w", err)
-	}
-	seq := func() uint32 {
-		if next >= reserved {
-			if err := reserve(); err != nil {
-				debugf("warning: %v", err)
-			}
-		}
-		s := next
-		next++
-		return s
+	seq, err := reserveSeq(c.Seq, block, saveSeq) // retries extend the block
+	if err != nil {
+		return err
 	}
 
 	adapter := bluetooth.DefaultAdapter
@@ -422,23 +412,12 @@ func sendOnOff(c *config, saveSeq func(uint32) error, dsts []uint16, on bool, sc
 
 // sendCommands sends each command to its destination over one connection.
 func sendCommands(c *config, saveSeq func(uint32) error, cmds []command, scanTimeout time.Duration) error {
-	const retries = 3
-	block := uint32(2 + retries*len(cmds))
+	block := uint32(2 + sendRepeats*len(cmds))
 	return withProxy(c, saveSeq, block, scanTimeout, func(p *proxyLink, k *meshKeys, seq func() uint32) error {
 		if err := p.handshake(k, c.Src, c.GroupAll, seq); err != nil {
 			return err
 		}
-		for _, cmd := range cmds {
-			for i := 0; i < retries; i++ {
-				debugf("-> dst=%#04x params %x try %d/%d", cmd.dst, cmd.params, i+1, retries)
-				if err := p.write(k.accessPDU(seq(), c.Src, cmd.dst, p.ivIndex, opTelinkCmd, cmd.params)); err != nil {
-					return err
-				}
-				time.Sleep(80 * time.Millisecond)
-			}
-		}
-		time.Sleep(200 * time.Millisecond) // let queued writes go out
-		return nil
+		return sendOn(&bleLink{p, k, c.Src, seq}, cmds)
 	})
 }
 
@@ -449,62 +428,49 @@ const provisionerAddr = 0x0001
 // queryStatus asks each light (unicast address) for its state. A light that
 // doesn't answer is absent from the result.
 func queryStatus(c *config, saveSeq func(uint32) error, addrs []uint16, scanTimeout time.Duration) (map[uint16]lightState, error) {
-	const rounds = 3
-	states := map[uint16]lightState{}
-	wanted := map[uint16]bool{}
-	for _, a := range addrs {
-		wanted[a] = true
-	}
-	block := uint32(2 + rounds*len(addrs))
+	states := map[uint16]lightState{} // accumulates across connection retries
+	block := uint32(2 + queryRounds*len(addrs))
 	err := withProxy(c, saveSeq, block, scanTimeout, func(p *proxyLink, k *meshKeys, seq func() uint32) error {
 		if err := p.handshake(k, c.Src, c.GroupAll, seq, provisionerAddr); err != nil {
 			return err
 		}
-		for round := 1; round <= rounds && answered(states) < len(wanted); round++ {
-			for _, dst := range addrs {
-				if s, ok := states[dst]; ok && !s.Unknown {
-					continue
-				}
-				debugf("-> dst=%#04x status request %d/%d", dst, round, rounds)
-				if err := p.write(k.accessPDU(seq(), c.Src, dst, p.ivIndex, opTelinkCmd, telinkStatusRequest())); err != nil {
-					return err
-				}
-				time.Sleep(80 * time.Millisecond)
-			}
-			p.collectStatus(k, wanted, states, 1500*time.Millisecond)
-			if linkDown.Load() && answered(states) < len(wanted) {
-				return errLinkDropped
+		var unread []uint16
+		for _, a := range addrs {
+			if s, ok := states[a]; !ok || s.Unknown {
+				unread = append(unread, a)
 			}
 		}
-		return nil
+		got, err := queryOn(&bleLink{p, k, c.Src, seq}, unread)
+		for a, s := range got {
+			states[a] = s
+		}
+		return err
 	})
 	return states, err
 }
 
-// collectStatus reads relayed PDUs into states until every wanted light has
-// answered or the wait is over.
-func (p *proxyLink) collectStatus(k *meshKeys, wanted map[uint16]bool, states map[uint16]lightState, wait time.Duration) {
-	deadline := time.After(wait)
-	for answered(states) < len(wanted) {
-		select {
-		case pdu := <-p.inbound:
-			p.mu.Lock()
-			iv := p.ivIndex
-			p.mu.Unlock()
-			src, dst, access, ok := k.parseAccessPDU(pdu, iv)
-			if !ok {
-				debugf("<- ignored, not a readable access message: %x", pdu)
-				continue
-			}
-			debugf("<- src=%#04x dst=%#04x access %x", src, dst, access)
-			if wanted[src] && len(access) >= 11 && access[0] == opTelinkCmd {
-				recordReply(states, src, access[1:11])
-			}
-		case <-deadline:
-			return
-		}
-	}
+// bleLink is a link through a connected proxy fixture.
+type bleLink struct {
+	p   *proxyLink
+	k   *meshKeys
+	src uint16
+	seq func() uint32
 }
+
+func (l *bleLink) send(dst uint16, params []byte) error {
+	l.p.mu.Lock()
+	iv := l.p.ivIndex
+	l.p.mu.Unlock()
+	return l.p.write(l.k.accessPDU(l.seq(), l.src, dst, iv, opTelinkCmd, params))
+}
+
+func (l *bleLink) inbox() <-chan meshReply { return l.p.inbound }
+
+func (l *bleLink) alive() bool { return !linkDown.Load() }
+
+func (l *bleLink) close() { closeLink(l.p.dev) }
+
+var _ link = (*bleLink)(nil)
 
 func scanAndPrint(c *config, timeout time.Duration) error {
 	adapter := bluetooth.DefaultAdapter
