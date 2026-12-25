@@ -63,6 +63,9 @@ func (f *fakeLink) alive() bool {
 func (f *fakeLink) close() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		panic("link closed twice") // the real one can't take it
+	}
 	f.closed = true
 }
 
