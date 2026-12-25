@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -101,6 +102,13 @@ func cmdSetup(args []string) error {
 	src := fs.String("src", "", "mesh source address to send from (default 0x7F01)")
 	_ = fs.Parse(args)
 
+	// The server rewrites config.json as it sends, so the two must not both run.
+	if _, running, err := findServer(); err != nil {
+		return err
+	} else if running {
+		return errors.New("a server is running; stop it before running setup")
+	}
+
 	path := *dbPath
 	if path == "" {
 		var err error
@@ -145,7 +153,7 @@ func cmdSetup(args []string) error {
 }
 
 func cmdQuery(cmd string, args []string, timeout time.Duration) error {
-	return runDirect(action{Name: cmd, Target: strings.Join(args, " ")}, timeout)
+	return runAction(action{Name: cmd, Target: strings.Join(args, " ")}, timeout)
 }
 
 func cmdOnOff(on bool, args []string, timeout time.Duration) error {
@@ -153,5 +161,5 @@ func cmdOnOff(on bool, args []string, timeout time.Duration) error {
 	if on {
 		name = "on"
 	}
-	return runDirect(action{Name: name, Target: strings.Join(args, " ")}, timeout)
+	return runAction(action{Name: name, Target: strings.Join(args, " ")}, timeout)
 }

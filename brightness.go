@@ -82,5 +82,5 @@ func cmdBrightness(args []string, timeout time.Duration) error {
 	if _, _, err := parseBrightness(args[0]); err != nil {
 		return err
 	}
-	return runDirect(action{Name: "brightness", Value: args[0], Target: strings.Join(args[1:], " ")}, timeout)
+	return runAction(action{Name: "brightness", Value: args[0], Target: strings.Join(args[1:], " ")}, timeout)
 }
