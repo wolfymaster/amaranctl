@@ -31,6 +31,7 @@ Usage:
   amaranctl brightness N|+N|-N [TARGET]      set or step brightness, 0-100%
   amaranctl lights                           list lights imported by setup
   amaranctl scan                             list nearby mesh lights
+  amaranctl serve [--port N]                 stay connected and serve a local HTTP API
 
 TARGET defaults to "all" (the mesh's All group). Otherwise it is a
 case-insensitive substring of a light's name or key, e.g. "c300d".
@@ -68,6 +69,8 @@ func run(cmd string, args []string, timeout time.Duration) error {
 		return cmdQuery(cmd, args, timeout)
 	case "brightness":
 		return cmdBrightness(args, timeout)
+	case "serve":
+		return cmdServe(args, timeout)
 	case "lights":
 		c, path, err := loadConfig()
 		if err != nil {

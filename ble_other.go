@@ -17,4 +17,8 @@ func queryStatus(*config, func(uint32) error, []uint16, time.Duration) (map[uint
 	return nil, errWindowsOnly
 }
 
+func newDialer(*config, func(uint32) error, time.Duration) (dialFunc, error) {
+	return nil, errWindowsOnly
+}
+
 func scanAndPrint(*config, time.Duration) error { return errWindowsOnly }

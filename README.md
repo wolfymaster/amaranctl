@@ -36,6 +36,7 @@ amaranctl brightness -10 c300d  # 10 points dimmer than it is now
 amaranctl on c300d        # lights whose name/key contains "c300d"
 amaranctl lights          # what setup imported
 amaranctl scan            # nearby mesh proxies, yours flagged
+amaranctl serve           # stay connected, see Server mode
 amaranctl -v off          # verbose BLE/mesh trace on stderr
 amaranctl -timeout 15s on # scan longer if the light is far away
 ```
@@ -54,6 +55,91 @@ and the command exits non-zero.
 
 The brightness command (`cmd_type 0x8F`) has not been verified on hardware yet.
 Check the result with `amaranctl status`.
+
+## Server mode
+
+A one-off command has to scan and connect first, which can take 30 seconds or
+more. `amaranctl serve` keeps one Bluetooth connection open so that commands can
+skip that. How fast they then are has not been measured on hardware.
+
+```
+amaranctl serve              # port 7420
+amaranctl serve --port 8000
+amaranctl -v serve           # also show why it can't connect
+amaranctl -timeout 15s serve # scan longer
+```
+
+It runs in the foreground and listens on `127.0.0.1` only. It prints its address,
+then a line each time the connection to the lights comes up or drops. It starts
+even if no light can be found, and keeps trying, waiting longer between attempts
+(up to 30 seconds); a request cuts that wait short. Press Ctrl+C to disconnect
+and stop.
+
+While the server holds the light's Bluetooth link, amaran Desktop may not be able
+to reach it.
+
+### Using it from the command line
+
+`on`, `off`, `toggle`, `status` and `brightness` use a running server, with the
+same output and exit codes. With nothing listening they connect by themselves as
+usual. Once the server has been asked, a failure is reported and the command is
+not also run directly. `-v` and `-timeout` on these commands don't change the
+running server.
+
+The server writes its port to `server.json` next to `config.json`, which is how
+the other commands find it. Run only one server.
+
+`setup` refuses to run while the server is up. `lights` and `scan` run as usual.
+
+### HTTP API
+
+| Request | Body or query | Does |
+|---|---|---|
+| `GET /v1/health` | | says whether the Bluetooth link is up |
+| `GET /v1/status` | `?target=` | asks the lights for their state |
+| `POST /v1/on`, `/v1/off` | `{"target": ""}` | switches |
+| `POST /v1/toggle` | `{"target": ""}` | reads, then sends on or off |
+| `POST /v1/brightness` | `{"value": "+10", "target": ""}` | sets or steps |
+
+`target` and `value` mean what they do on the command line. `value` is a string,
+and `target` may be left out. A body must be one JSON object (`{}` for all
+lights) with no other fields.
+
+```
+curl.exe -H "Content-Type: application/json" -d "{}" http://127.0.0.1:7420/v1/toggle
+```
+
+`health` replies `{"app":"amaranctl","connected":true}`. The others reply with
+the lights, the text the command line would print, and `error` if any part
+failed:
+
+```json
+{"lights":[{"key":"c300d","name":"LS C300d II","on":true}],"output":"all: on\n"}
+```
+
+Each light has `key` and `name`, plus what is known of its state: `on`,
+`brightness` (percent), and `kelvin` and `gm` or `hue` and `sat`. `on`, `off` and
+absolute `brightness` read nothing back, so their reply holds what was sent.
+
+| Status | Meaning |
+|---|---|
+| 200 | done |
+| 400 | bad request, such as an unknown target |
+| 403 | refused, see below |
+| 415 | a `POST` that isn't `application/json` |
+| 502 | the command failed, for example a light didn't answer |
+| 503 | no Bluetooth link, or the server is busy |
+
+Requests run one at a time, in arrival order. One that can't start within 10
+seconds of arriving fails, and is not applied later. If the link drops during a
+request, the server reconnects and retries once if it can do so in that time.
+
+### Browser protection
+
+So that a web page can't control your lights, the server refuses requests that
+have an `Origin` header or whose `Host` is not `127.0.0.1` or `localhost`, and
+`POST`s that are not `application/json`. There is no password: any program on
+the PC can use it.
 
 ## How it works
 
@@ -86,7 +172,7 @@ Messages are sent from unicast address `0x7F01`, not the app's provisioner
 address `0x0001`, so amaranctl's sequence numbers never collide with amaran
 Desktop's (fixtures drop messages whose SEQ isn't higher than the last one seen
 from that source). The next SEQ is persisted in `config.json` and reserved before
-each send, so it only moves forward.
+each send, so it only moves forward. The server reserves 256 at a time.
 
 If your lights ignore commands from `0x7F01`, re-run `amaranctl setup --src 0x0001`
 to reuse the app's address (the configuration that the projects below verified).

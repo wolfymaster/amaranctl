@@ -440,6 +440,53 @@ func queryStatus(c *config, saveSeq func(uint32) error, addrs []uint16, scanTime
 	return states, err
 }
 
+// newDialer sets up Bluetooth once and returns a dialFunc that connects
+// through the nearest proxy fixture that works.
+func newDialer(c *config, save func(uint32) error, scanTimeout time.Duration) (dialFunc, error) {
+	k, err := c.keys()
+	if err != nil {
+		return nil, err
+	}
+	seq, err := reserveSeq(c.Seq, seqBlock, save)
+	if err != nil {
+		return nil, err
+	}
+	adapter := bluetooth.DefaultAdapter
+	if err := adapter.Enable(); err != nil {
+		return nil, fmt.Errorf("enable bluetooth: %w", err)
+	}
+	watchLink(adapter)
+	ours := map[string]bool{}
+	for _, l := range c.Lights {
+		ours[strings.ToUpper(l.MAC)] = true
+	}
+
+	return func() (link, error) {
+		cands, err := scanProxies(adapter, ours, scanTimeout)
+		if err != nil {
+			return nil, err
+		}
+		if len(cands) == 0 {
+			return nil, errors.New("no mesh lights found nearby; is the light powered and Bluetooth on?")
+		}
+		var errs []string
+		for _, cand := range cands {
+			debugf("trying %s %q", cand.addr.String(), cand.name)
+			p, err := openProxy(adapter, cand, k)
+			if err == nil {
+				// Status replies go to provisionerAddr; see queryStatus.
+				if err = p.handshake(k, c.Src, c.GroupAll, seq, provisionerAddr); err == nil {
+					return &bleLink{p, k, c.Src, seq}, nil
+				}
+				closeLink(p.dev)
+			}
+			debugf("  %v", err)
+			errs = append(errs, fmt.Sprintf("%s: %v", cand.addr.String(), err))
+		}
+		return nil, fmt.Errorf("could not reach the mesh: %s", strings.Join(errs, "; "))
+	}, nil
+}
+
 // bleLink is a link through a connected proxy fixture.
 type bleLink struct {
 	p   *proxyLink
