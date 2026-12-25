@@ -401,15 +401,6 @@ func withProxy(c *config, saveSeq func(uint32) error, block uint32, scanTimeout 
 	return fmt.Errorf("could not reach the mesh:\n  %s", strings.Join(errs, "\n  "))
 }
 
-// sendOnOff sends the Telink on/off command to each destination address.
-func sendOnOff(c *config, saveSeq func(uint32) error, dsts []uint16, on bool, scanTimeout time.Duration) error {
-	var cmds []command
-	for _, dst := range dsts {
-		cmds = append(cmds, command{dst, telinkOnOff(on)})
-	}
-	return sendCommands(c, saveSeq, cmds, scanTimeout)
-}
-
 // sendCommands sends each command to its destination over one connection.
 func sendCommands(c *config, saveSeq func(uint32) error, cmds []command, scanTimeout time.Duration) error {
 	block := uint32(2 + sendRepeats*len(cmds))

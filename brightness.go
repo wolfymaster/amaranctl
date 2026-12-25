@@ -1,11 +1,9 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -78,41 +76,11 @@ func stepBrightness(w io.Writer, lights []light, delta int, query queryFunc, sen
 
 func cmdBrightness(args []string, timeout time.Duration) error {
 	if len(args) == 0 {
-		return errors.New("usage: amaranctl brightness <0-100|+N|-N> [TARGET]")
+		return errBrightnessUsage
 	}
-	level, relative, err := parseBrightness(args[0])
-	if err != nil {
+	// Reject a bad value before looking for the config.
+	if _, _, err := parseBrightness(args[0]); err != nil {
 		return err
 	}
-	c, path, err := loadConfig()
-	if err != nil {
-		return err
-	}
-	target := strings.Join(args[1:], " ")
-	save := func(seq uint32) error { c.Seq = seq; return saveConfig(c, path) }
-	send := func(cmds []command) error { return sendCommands(c, save, cmds, timeout) }
-
-	if relative {
-		lights, err := c.targetLights(target)
-		if err != nil {
-			return err
-		}
-		return stepBrightness(os.Stdout, lights, level, func(addrs []uint16) (map[uint16]lightState, error) {
-			return queryStatus(c, save, addrs, timeout)
-		}, send)
-	}
-
-	dsts, names, err := c.resolveTargets(target)
-	if err != nil {
-		return err
-	}
-	var cmds []command
-	for _, d := range dsts {
-		cmds = append(cmds, command{d, telinkBrightness(level)})
-	}
-	if err := send(cmds); err != nil {
-		return err
-	}
-	fmt.Printf("%s: %s\n", strings.Join(names, ", "), percent(level))
-	return nil
+	return runDirect(action{Name: "brightness", Value: args[0], Target: strings.Join(args[1:], " ")}, timeout)
 }

@@ -145,47 +145,13 @@ func cmdSetup(args []string) error {
 }
 
 func cmdQuery(cmd string, args []string, timeout time.Duration) error {
-	c, path, err := loadConfig()
-	if err != nil {
-		return err
-	}
-	lights, err := c.targetLights(strings.Join(args, " "))
-	if err != nil {
-		return err
-	}
-	save := func(seq uint32) error { c.Seq = seq; return saveConfig(c, path) }
-	query := func(addrs []uint16) (map[uint16]lightState, error) {
-		return queryStatus(c, save, addrs, timeout)
-	}
-	if cmd == "status" {
-		return status(os.Stdout, lights, query)
-	}
-	return toggle(os.Stdout, lights, query, func(dsts []uint16, on bool) error {
-		return sendOnOff(c, save, dsts, on, timeout)
-	})
+	return runDirect(action{Name: cmd, Target: strings.Join(args, " ")}, timeout)
 }
 
 func cmdOnOff(on bool, args []string, timeout time.Duration) error {
-	c, path, err := loadConfig()
-	if err != nil {
-		return err
-	}
-	target := ""
-	if len(args) > 0 {
-		target = strings.Join(args, " ")
-	}
-	dsts, names, err := c.resolveTargets(target)
-	if err != nil {
-		return err
-	}
-	save := func(seq uint32) error { c.Seq = seq; return saveConfig(c, path) }
-	if err := sendOnOff(c, save, dsts, on, timeout); err != nil {
-		return err
-	}
-	state := "off"
+	name := "off"
 	if on {
-		state = "on"
+		name = "on"
 	}
-	fmt.Printf("%s: %s\n", strings.Join(names, ", "), state)
-	return nil
+	return runDirect(action{Name: name, Target: strings.Join(args, " ")}, timeout)
 }
