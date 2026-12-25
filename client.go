@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -20,9 +21,10 @@ const defaultPort = 7420
 
 const (
 	dialWait    = 500 * time.Millisecond
-	healthWait  = 2 * time.Second
 	forwardWait = 60 * time.Second
 )
+
+var healthWait = 2 * time.Second
 
 // serverInfo is what server.json holds.
 type serverInfo struct {
@@ -71,6 +73,50 @@ func httpClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, Transport: &http.Transport{DisableKeepAlives: true}}
 }
 
+// errNotServer means that a listener is some other program.
+var errNotServer = errors.New("not an amaranctl server")
+
+// checkHealth asks the listener at addr whether it is a server. It is done by
+// hand because net/http doesn't tell a reply that isn't HTTP from no reply.
+func checkHealth(conn net.Conn, addr string) error {
+	_ = conn.SetDeadline(time.Now().Add(healthWait))
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/health", nil)
+	if err != nil {
+		return err
+	}
+	req.Close = true
+	writeErr := req.Write(conn) // it may have replied all the same
+
+	r := bufio.NewReader(conn)
+	for i, want := range []byte("HTTP/") {
+		b, err := r.Peek(i + 1)
+		if err != nil {
+			return errors.Join(writeErr, err)
+		}
+		if b[i] != want {
+			return errNotServer
+		}
+	}
+	resp, err := http.ReadResponse(r, req)
+	if err != nil {
+		var netErr net.Error
+		if errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return err // cut short
+		}
+		return errNotServer
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return err
+	}
+	var health apiHealth
+	if json.Unmarshal(b, &health) != nil || health.App != "amaranctl" {
+		return errNotServer
+	}
+	return nil
+}
+
 // findServer looks for a running server. Nothing listening, or some other
 // program, means there is none. A listener that doesn't answer is an error,
 // as it may be a server that holds the light.
@@ -85,24 +131,24 @@ func findServer() (base string, running bool, err error) {
 		debugf("no server: %v", err)
 		return "", false, nil
 	}
-	conn.Close()
+	defer conn.Close()
 
-	base = "http://" + addr
-	resp, err := httpClient(healthWait).Get(base + "/v1/health")
-	if err != nil {
-		return "", false, fmt.Errorf("no answer from the server on port %d: %w", port, err)
-	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
-	if err != nil {
-		return "", false, fmt.Errorf("no answer from the server on port %d: %w", port, err)
-	}
-	var health apiHealth
-	if json.Unmarshal(b, &health) != nil || health.App != "amaranctl" {
+	err = checkHealth(conn, addr)
+	if errors.Is(err, errNotServer) {
 		debugf("port %d belongs to another program", port)
 		return "", false, nil
 	}
-	return base, true, nil
+	if err != nil {
+		path, _ := serverFile() // serverPort has already found it
+		other := defaultPort + 1
+		if port == other {
+			other++
+		}
+		return "", false, fmt.Errorf("no answer on port %d: %w\n"+
+			"If a server is running there, restart it. If it is another program, put an unused port in %s, like {\"port\": %d}",
+			port, err, path, other)
+	}
+	return "http://" + addr, true, nil
 }
 
 // forward has the server at base carry out a, writing what the user should see

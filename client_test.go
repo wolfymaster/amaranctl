@@ -102,8 +102,65 @@ func TestFindServerNoAnswer(t *testing.T) {
 	startServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		panic(http.ErrAbortHandler)
 	}))
-	if _, running, err := findServer(); running || err == nil {
+	path, _ := serverFile()
+	if _, running, err := findServer(); running || err == nil || !strings.Contains(err.Error(), path) {
 		t.Errorf("%v %v", running, err)
+	}
+}
+
+// rawServer answers each connection with reply, then keeps it open.
+func rawServer(t *testing.T, reply string) {
+	t.Helper()
+	tempConfig(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done); l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = conn.Write([]byte(reply))
+				<-done
+			}()
+		}
+	}()
+	writePort(t, l.Addr())
+}
+
+// A program that doesn't speak HTTP can't be a server.
+func TestFindServerNotHTTP(t *testing.T) {
+	for name, reply := range map[string]string{
+		"banner":     "SSH-2.0-OpenSSH_9.6\r\n",
+		"no newline": "\x15\x03\x01",
+		"bad status": "HTTP/1.1 what\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			rawServer(t, reply)
+			if _, running, err := findServer(); running || err != nil {
+				t.Errorf("%v %v", running, err)
+			}
+		})
+	}
+}
+
+func TestFindServerTimeout(t *testing.T) {
+	defer func(d time.Duration) { healthWait = d }(healthWait)
+	healthWait = 20 * time.Millisecond
+	for name, reply := range map[string]string{"nothing": "", "part": "HTTP/1.1 200 OK\r\n"} {
+		t.Run(name, func(t *testing.T) {
+			rawServer(t, reply)
+			path, _ := serverFile()
+			if _, running, err := findServer(); running || err == nil || !strings.Contains(err.Error(), path) {
+				t.Errorf("%v %v", running, err)
+			}
+		})
 	}
 }
 
