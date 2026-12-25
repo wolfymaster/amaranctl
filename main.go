@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -30,6 +31,7 @@ Usage:
   amaranctl brightness N|+N|-N [TARGET]      set or step brightness, 0-100%
   amaranctl lights                           list lights imported by setup
   amaranctl scan                             list nearby mesh lights
+  amaranctl serve [--port N]                 stay connected and serve a local HTTP API
 
 TARGET defaults to "all" (the mesh's All group). Otherwise it is a
 case-insensitive substring of a light's name or key, e.g. "c300d".
@@ -67,6 +69,8 @@ func run(cmd string, args []string, timeout time.Duration) error {
 		return cmdQuery(cmd, args, timeout)
 	case "brightness":
 		return cmdBrightness(args, timeout)
+	case "serve":
+		return cmdServe(args, timeout)
 	case "lights":
 		c, path, err := loadConfig()
 		if err != nil {
@@ -100,6 +104,13 @@ func cmdSetup(args []string) error {
 	dbPath := fs.String("db", "", "path to amaran.db (default: auto-detect)")
 	src := fs.String("src", "", "mesh source address to send from (default 0x7F01)")
 	_ = fs.Parse(args)
+
+	// The server rewrites config.json as it sends, so the two must not both run.
+	if _, running, err := findServer(); err != nil {
+		return err
+	} else if running {
+		return errors.New("a server is running; stop it before running setup")
+	}
 
 	path := *dbPath
 	if path == "" {
@@ -145,47 +156,13 @@ func cmdSetup(args []string) error {
 }
 
 func cmdQuery(cmd string, args []string, timeout time.Duration) error {
-	c, path, err := loadConfig()
-	if err != nil {
-		return err
-	}
-	lights, err := c.targetLights(strings.Join(args, " "))
-	if err != nil {
-		return err
-	}
-	save := func(seq uint32) error { c.Seq = seq; return saveConfig(c, path) }
-	query := func(addrs []uint16) (map[uint16]lightState, error) {
-		return queryStatus(c, save, addrs, timeout)
-	}
-	if cmd == "status" {
-		return status(os.Stdout, lights, query)
-	}
-	return toggle(os.Stdout, lights, query, func(dsts []uint16, on bool) error {
-		return sendOnOff(c, save, dsts, on, timeout)
-	})
+	return runAction(action{Name: cmd, Target: strings.Join(args, " ")}, timeout)
 }
 
 func cmdOnOff(on bool, args []string, timeout time.Duration) error {
-	c, path, err := loadConfig()
-	if err != nil {
-		return err
-	}
-	target := ""
-	if len(args) > 0 {
-		target = strings.Join(args, " ")
-	}
-	dsts, names, err := c.resolveTargets(target)
-	if err != nil {
-		return err
-	}
-	save := func(seq uint32) error { c.Seq = seq; return saveConfig(c, path) }
-	if err := sendOnOff(c, save, dsts, on, timeout); err != nil {
-		return err
-	}
-	state := "off"
+	name := "off"
 	if on {
-		state = "on"
+		name = "on"
 	}
-	fmt.Printf("%s: %s\n", strings.Join(names, ", "), state)
-	return nil
+	return runAction(action{Name: name, Target: strings.Join(args, " ")}, timeout)
 }
