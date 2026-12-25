@@ -385,3 +385,17 @@ func TestConcurrentStepsAccumulate(t *testing.T) {
 		t.Errorf("level %d", light.levels[2])
 	}
 }
+
+// A panic while dialling must not take the server down.
+func TestDialPanic(t *testing.T) {
+	var tries atomic.Int32
+	light := newFakeLink(nil)
+	m := startManager(t, func() (link, error) {
+		if tries.Add(1) == 1 {
+			var op *config
+			_ = op.Seq
+		}
+		return light, nil
+	})
+	waitFor(t, "link", m.connected)
+}

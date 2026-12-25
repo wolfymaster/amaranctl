@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -50,6 +51,7 @@ func TestServePortTaken(t *testing.T) {
 type running struct {
 	l    net.Listener
 	out  *syncBuffer
+	errs *syncBuffer
 	stop context.CancelFunc
 	done chan error
 }
@@ -62,11 +64,11 @@ func startServe(t *testing.T, dial dialFunc) running {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := running{l, &syncBuffer{}, cancel, make(chan error, 1)}
+	r := running{l, &syncBuffer{}, &syncBuffer{}, cancel, make(chan error, 1)}
 	c := &config{Lights: testLights, GroupAll: 0xC000}
 	finished := make(chan struct{})
 	go func() {
-		r.done <- serveOn(ctx, l, c, dial, r.out)
+		r.done <- serveOn(ctx, l, c, dial, r.out, r.errs)
 		close(finished)
 	}()
 	t.Cleanup(func() { cancel(); <-finished })
@@ -177,4 +179,32 @@ func TestRefuseSecondServerOwnPort(t *testing.T) {
 	if err := refuseSecondServer(l.Addr().(*net.TCPAddr).Port); err != nil {
 		t.Error(err)
 	}
+}
+
+// Without -v, the first failure to connect is shown, and the first after each
+// drop, but not every retry.
+func TestServeReportsConnectFailureOnce(t *testing.T) {
+	light := newFakeLink(nil)
+	var tries atomic.Int32
+	r := startServe(t, func() (link, error) {
+		if tries.Add(1) == 3 {
+			return light, nil
+		}
+		return nil, errNoFixture
+	})
+	failures := func() int { return strings.Count(r.errs.String(), errNoFixture.Error()) }
+	request := func() { // cuts the backoff short
+		_, _ = http.Post("http://"+r.l.Addr().String()+"/v1/on", "application/json", strings.NewReader("{}"))
+	}
+	waitFor(t, "first failure", func() bool { return failures() == 1 })
+	request()
+	waitFor(t, "link", func() bool { return strings.Contains(r.out.String(), "connected to the lights") })
+	if n := failures(); n != 1 || tries.Load() != 3 {
+		t.Errorf("%d failures shown after %d tries: %q", n, tries.Load(), r.errs.String())
+	}
+	if !strings.Contains(r.errs.String(), "amaran Desktop") {
+		t.Errorf("no hint: %q", r.errs.String())
+	}
+	light.kill()
+	waitFor(t, "failure after the drop", func() bool { return failures() == 2 })
 }

@@ -123,6 +123,9 @@ func (s *server) action(name string) http.HandlerFunc {
 				err = do(func(l link) error {
 					states, err = queryOn(l, addrs)
 					recordRead(lights, states)
+					if err == nil {
+						s.m.heard(l, len(states), len(addrs) == len(s.c.Lights))
+					}
 					return err
 				})
 				return states, err

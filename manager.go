@@ -35,6 +35,10 @@ type linkManager struct {
 	wake    chan struct{} // a request wants a link: dial without backing off
 	stopped chan struct{} // closed when run is told to stop
 
+	// Only the holder of the turn touches these.
+	answered bool // a light has answered on the current link
+	silent   link // to be discarded at the end of the request
+
 	mu  sync.Mutex
 	cur link          // nil while disconnected
 	up  chan struct{} // closed while cur is set
@@ -63,7 +67,7 @@ func (m *linkManager) run(ctx context.Context) {
 		case <-m.wake: // this dial serves whoever asked before it
 		default:
 		}
-		l, err := m.dial()
+		l, err := noPanic(m.dial)
 		if err != nil {
 			debugf("connect: %v (next try in %s)", err, delay)
 			select {
@@ -126,6 +130,7 @@ func (m *linkManager) discard(l link) {
 	if cur, _ := m.current(); cur != l {
 		return
 	}
+	m.answered = false
 	l.close() // before cur is cleared, so before run can dial again
 	m.mu.Lock()
 	m.cur, m.up = nil, make(chan struct{})
@@ -133,6 +138,29 @@ func (m *linkManager) discard(l link) {
 	select {
 	case m.lost <- struct{}{}:
 	default:
+	}
+}
+
+// heard notes how many lights answered a status query on l. A link can be up
+// and yet carry no replies, so one that nothing answered on is replaced after
+// this request. It is kept if only some lights were asked (not everyone) and
+// it has worked before, as those may just be off. The caller holds the turn.
+func (m *linkManager) heard(l link, replies int, everyone bool) {
+	switch {
+	case replies > 0:
+		m.answered = true
+	case everyone || !m.answered:
+		m.silent = l
+	}
+}
+
+// dropSilent discards the link if heard found it wanting. The caller holds the
+// turn.
+func (m *linkManager) dropSilent() {
+	if m.silent != nil {
+		debugf("no light answered, replacing the link")
+		m.discard(m.silent)
+		m.silent = nil
 	}
 }
 
@@ -203,6 +231,7 @@ func (m *linkManager) request(ctx context.Context, fn func(do stepFunc) error) e
 		return m.tooLate()
 	}
 	defer func() { <-m.turn }()
+	defer m.dropSilent()
 	if ctx.Err() != nil {
 		return m.tooLate()
 	}

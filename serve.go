@@ -9,7 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
-	ossignal "os/signal" // ble_windows.go has its own signal
+	ossignal "os/signal" // proxy.go has its own signal
 	"strconv"
 	"time"
 )
@@ -53,7 +53,7 @@ func cmdServe(args []string, scanTimeout time.Duration) error {
 	ctx, stop := ossignal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	context.AfterFunc(ctx, stop) // a second Ctrl+C kills the process
-	return serveOn(ctx, l, c, dial, os.Stdout)
+	return serveOn(ctx, l, c, dial, os.Stdout, os.Stderr)
 }
 
 // refuseSecondServer fails if a server is running on another port: two would
@@ -77,7 +77,7 @@ func refuseSecondServer(port int) error {
 // serveOn serves the API on l over a link kept up with dial, until ctx ends or
 // serving fails. The link is closed before it returns, unless a dial or a
 // request in progress outlasts both waits.
-func serveOn(ctx context.Context, l net.Listener, c *config, dial dialFunc, out io.Writer) error {
+func serveOn(ctx context.Context, l net.Listener, c *config, dial dialFunc, out, errOut io.Writer) error {
 	port := l.Addr().(*net.TCPAddr).Port
 	if err := writeServerFile(port); err != nil {
 		return err
@@ -86,7 +86,7 @@ func serveOn(ctx context.Context, l net.Listener, c *config, dial dialFunc, out 
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	m := newLinkManager(announce(dial, out))
+	m := newLinkManager(announce(dial, out, errOut))
 	closed := make(chan struct{})
 	go func() { m.run(ctx); close(closed) }()
 
@@ -126,13 +126,21 @@ func (l announcedLink) close() {
 	fmt.Fprintln(l.out, "disconnected from the lights")
 }
 
-// announce wraps dial so that each link coming up or dropping is reported.
-func announce(dial dialFunc, out io.Writer) dialFunc {
+// announce wraps dial so that each link coming up or dropping is reported, as
+// is the first failure to connect at the start and after each drop.
+func announce(dial dialFunc, out, errOut io.Writer) dialFunc {
+	reported := false
 	return func() (link, error) {
-		l, err := dial()
+		l, err := noPanic(dial)
 		if err != nil {
+			if !reported {
+				reported = true
+				fmt.Fprintf(errOut, "amaranctl: can't connect to the lights, will keep trying: %v\n"+
+					"amaranctl: if amaran Desktop is running, quit it, as it may be holding the light\n", err)
+			}
 			return nil, err
 		}
+		reported = false
 		fmt.Fprintln(out, "connected to the lights")
 		return announcedLink{l, out}, nil
 	}

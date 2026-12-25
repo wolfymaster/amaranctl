@@ -5,9 +5,29 @@ import (
 	"time"
 )
 
-// withTimeout runs fn, giving up on it after d.
+// withTimeout runs fn, giving up on it after d. A panic in fn is an error. fn
+// may still be running after a timeout.
 func withTimeout[T any](d time.Duration, fn func() (T, error)) (T, error) {
 	return withTimeoutLate(d, fn, nil)
+}
+
+// bounded is withTimeout for calls that only return an error.
+func bounded(d time.Duration, fn func() error) error {
+	_, err := withTimeout(d, func() (struct{}, error) { return struct{}{}, fn() })
+	return err
+}
+
+// noPanic runs fn, turning a panic into errLinkDropped. The Bluetooth library
+// dereferences nil when Windows refuses a call on a connection that is going
+// away.
+func noPanic[T any](fn func() (T, error)) (v T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			debugf("recovered: %v", r)
+			err = errLinkDropped
+		}
+	}()
+	return fn()
 }
 
 // withTimeoutLate is withTimeout for results that hold something: one that
@@ -18,7 +38,7 @@ func withTimeoutLate[T any](d time.Duration, fn func() (T, error), late func(T))
 		err error
 	}
 	ch := make(chan res, 1)
-	go func() { v, err := fn(); ch <- res{v, err} }()
+	go func() { v, err := noPanic(fn); ch <- res{v, err} }()
 	select {
 	case r := <-ch:
 		return r.v, r.err
@@ -26,7 +46,7 @@ func withTimeoutLate[T any](d time.Duration, fn func() (T, error), late func(T))
 		if late != nil {
 			go func() {
 				if r := <-ch; r.err == nil {
-					late(r.v)
+					_, _ = noPanic(func() (struct{}, error) { late(r.v); return struct{}{}, nil })
 				}
 			}()
 		}

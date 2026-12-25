@@ -92,3 +92,10 @@ func TestStopScanAfterCancelled(t *testing.T) {
 		}
 	}
 }
+
+func TestWithTimeoutPanic(t *testing.T) {
+	_, err := withTimeout(time.Second, func() (int, error) { panic("nil operation") })
+	if !errors.Is(err, errLinkDropped) {
+		t.Errorf("err %v", err)
+	}
+}

@@ -211,3 +211,83 @@ func TestNoLink(t *testing.T) {
 		t.Errorf("%d %+v", code, got)
 	}
 }
+
+// A link nothing answers on is replaced, unless another light has answered on
+// it and may still be reachable. The silent request itself isn't repeated.
+func TestSilentLink(t *testing.T) {
+	defer func(d time.Duration) { replyWait = d }(replyWait)
+	replyWait = time.Millisecond
+	status := func(target string) *http.Request { return apiReq("GET", "/v1/status?target="+target, "") }
+	for name, tc := range map[string]struct {
+		levels map[uint16]int
+		before string // a light asked first
+		req    *http.Request
+		sent   int
+		keep   bool
+	}{
+		"all silent":            {nil, "", status(""), 2 * queryRounds, false},
+		"toggle":                {nil, "", apiReq("POST", "/v1/toggle", `{}`), 2 * queryRounds, false},
+		"step":                  {nil, "", apiReq("POST", "/v1/brightness", `{"value":"+10"}`), 2 * queryRounds, false},
+		"one, nothing heard":    {nil, "", status("60x"), queryRounds, false},
+		"one, another answered": {map[uint16]int{2: 300}, "c300d", status("60x"), 1 + queryRounds, true},
+		"some answered":         {map[uint16]int{2: 300}, "", status(""), 1 + queryRounds, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			first, second := newFakeLink(tc.levels), newFakeLink(nil)
+			m := startManager(t, dialer(first, second))
+			waitFor(t, "link", m.connected)
+			h := newHandler(&config{Lights: testLights, GroupAll: 0xC000}, m)
+			if tc.before != "" {
+				if code, got := serve(t, h, status(tc.before)); code != 200 {
+					t.Fatalf("%d %+v", code, got)
+				}
+			}
+			code, got := serve(t, h, tc.req)
+			if code != 502 || !strings.HasPrefix(got.Error, "no reply from ") {
+				t.Errorf("%d %+v", code, got)
+			}
+			if first.isClosed() == tc.keep {
+				t.Errorf("closed %v", first.isClosed())
+			}
+			waitFor(t, "link", m.connected)
+			if first.sentCount() != tc.sent || second.sentCount() != 0 {
+				t.Errorf("sent %d then %d", first.sentCount(), second.sentCount())
+			}
+		})
+	}
+}
+
+// Every light going quiet on a link that used to work means the link is bad.
+func TestLinkGoesSilent(t *testing.T) {
+	defer func(d time.Duration) { replyWait = d }(replyWait)
+	replyWait = time.Millisecond
+	first := newFakeLink(map[uint16]int{2: 300, 3: 300})
+	h := connectedHandler(t, first)
+	if code, got := serve(t, h, apiReq("GET", "/v1/status", "")); code != 200 {
+		t.Fatalf("%d %+v", code, got)
+	}
+	first.mu.Lock()
+	first.levels = nil
+	first.mu.Unlock()
+	if code, _ := serve(t, h, apiReq("GET", "/v1/status", "")); code != 502 || !first.isClosed() {
+		t.Errorf("%d closed %v", code, first.isClosed())
+	}
+}
+
+// Having answered on an earlier link says nothing about the present one.
+func TestSilentLinkAfterReconnect(t *testing.T) {
+	defer func(d time.Duration) { replyWait = d }(replyWait)
+	replyWait = time.Millisecond
+	first, second := newFakeLink(map[uint16]int{2: 300}), newFakeLink(nil)
+	m := startManager(t, dialer(first, second))
+	waitFor(t, "link", m.connected)
+	h := newHandler(&config{Lights: testLights, GroupAll: 0xC000}, m)
+	if code, got := serve(t, h, apiReq("GET", "/v1/status?target=c300d", "")); code != 200 {
+		t.Fatalf("%d %+v", code, got)
+	}
+	first.kill()
+	waitFor(t, "second link", func() bool { return first.isClosed() && m.connected() })
+	if code, _ := serve(t, h, apiReq("GET", "/v1/status?target=60x", "")); code != 502 || !second.isClosed() {
+		t.Errorf("%d closed %v", code, second.isClosed())
+	}
+}
