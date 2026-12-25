@@ -1,0 +1,197 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// testHandler serves the test lights over a manager using dial.
+func testHandler(t *testing.T, dial dialFunc) http.Handler {
+	t.Helper()
+	return newHandler(&config{Lights: testLights, GroupAll: 0xC000}, startManager(t, dial))
+}
+
+// connectedHandler is testHandler once its link to the fake lights is up.
+func connectedHandler(t *testing.T, fake *fakeLink) http.Handler {
+	t.Helper()
+	m := startManager(t, dialer(fake))
+	waitFor(t, "link", m.connected)
+	return newHandler(&config{Lights: testLights, GroupAll: 0xC000}, m)
+}
+
+func apiReq(method, path, body string) *http.Request {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Host = "127.0.0.1:7420"
+	if method == http.MethodPost {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	return r
+}
+
+func serve(t *testing.T, h http.Handler, r *http.Request) (int, apiResponse) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var got apiResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("%v: %q", err, w.Body.String())
+	}
+	return w.Code, got
+}
+
+func isOn(l apiLight, want bool) bool { return l.On != nil && *l.On == want }
+
+func TestHealth(t *testing.T) {
+	h := connectedHandler(t, newFakeLink(nil))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, apiReq("GET", "/v1/health", ""))
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"app":"amaranctl","connected":true}` {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestOn(t *testing.T) {
+	h := connectedHandler(t, newFakeLink(nil))
+	code, got := serve(t, h, apiReq("POST", "/v1/on", `{}`))
+	if code != 200 || got.Output != "all: on\n" || got.Error != "" {
+		t.Errorf("%d %+v", code, got)
+	}
+	if len(got.Lights) != 2 || !isOn(got.Lights[0], true) || !isOn(got.Lights[1], true) {
+		t.Errorf("lights %+v", got.Lights)
+	}
+}
+
+func TestToggleRequest(t *testing.T) {
+	h := connectedHandler(t, newFakeLink(map[uint16]int{2: 300}))
+	code, got := serve(t, h, apiReq("POST", "/v1/toggle", `{"target":"c300d"}`))
+	if code != 200 || got.Output != "c300d: off\n" {
+		t.Errorf("%d %+v", code, got)
+	}
+	if len(got.Lights) != 1 || !isOn(got.Lights[0], false) {
+		t.Errorf("lights %+v", got.Lights)
+	}
+}
+
+func TestBrightnessRequest(t *testing.T) {
+	h := connectedHandler(t, newFakeLink(map[uint16]int{2: 300}))
+	code, got := serve(t, h, apiReq("POST", "/v1/brightness", `{"value":"+10","target":"c300d"}`))
+	if code != 200 || got.Output != "c300d: 40%\n" || len(got.Lights) != 1 {
+		t.Fatalf("%d %+v", code, got)
+	}
+	l := got.Lights[0]
+	if !isOn(l, true) || l.Brightness == nil || *l.Brightness != 40 || l.Kelvin == nil || l.GM == nil || l.Hue != nil || l.Sat != nil {
+		t.Errorf("light %+v", l)
+	}
+}
+
+func TestStatusSilentLight(t *testing.T) {
+	defer func(d time.Duration) { replyWait = d }(replyWait)
+	replyWait = time.Millisecond
+	h := connectedHandler(t, newFakeLink(map[uint16]int{2: 300}))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, apiReq("GET", "/v1/status", ""))
+	var got apiResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 502 || got.Error != "no reply from key-60x" || len(got.Lights) != 2 {
+		t.Fatalf("%d %+v", w.Code, got)
+	}
+	if !isOn(got.Lights[0], true) || got.Lights[1].On != nil {
+		t.Errorf("lights %+v", got.Lights)
+	}
+	if !strings.Contains(w.Body.String(), `{"key":"key-60x","name":"amaran 60x"}`) {
+		t.Errorf("silent light has more than key and name: %s", w.Body)
+	}
+}
+
+func TestStatusTarget(t *testing.T) {
+	h := connectedHandler(t, newFakeLink(map[uint16]int{2: 300}))
+	code, got := serve(t, h, apiReq("GET", "/v1/status?target=c300d", ""))
+	if code != 200 || len(got.Lights) != 1 || got.Lights[0].Key != "c300d" {
+		t.Errorf("%d %+v", code, got)
+	}
+}
+
+// A state that was never sent is not reported.
+func TestSendFails(t *testing.T) {
+	first, second := newFakeLink(nil), newFakeLink(nil)
+	first.failSend, second.failSend = true, true
+	h := testHandler(t, dialer(first, second))
+	code, got := serve(t, h, apiReq("POST", "/v1/on", `{}`))
+	if code != 503 || got.Output != "" || got.Error == "" || len(got.Lights) != 2 {
+		t.Fatalf("%d %+v", code, got)
+	}
+	if got.Lights[0].On != nil || got.Lights[1].On != nil {
+		t.Errorf("lights %+v", got.Lights)
+	}
+}
+
+func TestBrowserRequestsRejected(t *testing.T) {
+	light := newFakeLink(nil)
+	h := connectedHandler(t, light)
+	for name, tc := range map[string]struct {
+		change func(*http.Request)
+		code   int
+	}{
+		"origin": {func(r *http.Request) { r.Header.Set("Origin", "http://x.example") }, 403},
+		"host":   {func(r *http.Request) { r.Host = "evil.example" }, 403},
+		"text":   {func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") }, 415},
+	} {
+		r := apiReq("POST", "/v1/on", `{}`)
+		tc.change(r)
+		if code, got := serve(t, h, r); code != tc.code || got.Error == "" {
+			t.Errorf("%s: %d %+v", name, code, got)
+		}
+	}
+	if n := light.sentCount(); n != 0 {
+		t.Errorf("sent %d", n)
+	}
+}
+
+func TestLocalhostAllowed(t *testing.T) {
+	h := connectedHandler(t, newFakeLink(nil))
+	r := apiReq("POST", "/v1/off", `{}`)
+	r.Host = "localhost:7420"
+	r.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if code, got := serve(t, h, r); code != 200 || got.Output != "all: off\n" {
+		t.Errorf("%d %+v", code, got)
+	}
+}
+
+func TestBadRequestWhileDisconnected(t *testing.T) {
+	defer func(d time.Duration) { linkWait = d }(linkWait)
+	linkWait = 5 * time.Second
+	h := testHandler(t, dialer())
+	for name, tc := range map[string]struct{ path, body, err string }{
+		"target":   {"/v1/on", `{"target":"nope"}`, "no light matches"},
+		"value":    {"/v1/brightness", `{"value":"150"}`, "brightness must be"},
+		"no value": {"/v1/brightness", `{}`, "brightness needs a value"},
+		"body":     {"/v1/on", `{`, "bad JSON"},
+		"trailing": {"/v1/on", `{}{}`, "bad JSON"},
+		"too big":  {"/v1/on", `{"target":"` + strings.Repeat(" ", 4096) + `"}`, "bad JSON"},
+	} {
+		start := time.Now()
+		code, got := serve(t, h, apiReq("POST", tc.path, tc.body))
+		if code != 400 || !strings.Contains(got.Error, tc.err) || strings.Contains(got.Error, "usage:") {
+			t.Errorf("%s: %d %q", name, code, got.Error)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Errorf("%s: took %v", name, d)
+		}
+	}
+}
+
+func TestNoLink(t *testing.T) {
+	defer func(d time.Duration) { linkWait = d }(linkWait)
+	linkWait = 50 * time.Millisecond
+	h := testHandler(t, dialer())
+	code, got := serve(t, h, apiReq("POST", "/v1/on", `{}`))
+	if code != 503 || !strings.Contains(got.Error, "still connecting") {
+		t.Errorf("%d %+v", code, got)
+	}
+}
