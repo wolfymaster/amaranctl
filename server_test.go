@@ -173,6 +173,8 @@ func TestBadRequestWhileDisconnected(t *testing.T) {
 		"no value": {"/v1/brightness", `{}`, "brightness needs a value"},
 		"body":     {"/v1/on", `{`, "bad JSON"},
 		"trailing": {"/v1/on", `{}{}`, "bad JSON"},
+		"unknown":  {"/v1/on", `{"targt":"c300d"}`, "bad JSON"},
+		"null":     {"/v1/on", `null`, "bad JSON"},
 		"too big":  {"/v1/on", `{"target":"` + strings.Repeat(" ", 4096) + `"}`, "bad JSON"},
 	} {
 		start := time.Now()
@@ -183,6 +185,20 @@ func TestBadRequestWhileDisconnected(t *testing.T) {
 		if d := time.Since(start); d > time.Second {
 			t.Errorf("%s: took %v", name, d)
 		}
+	}
+}
+
+// A body that doesn't say what it means must not act on every light.
+func TestBadBodySendsNothing(t *testing.T) {
+	light := newFakeLink(nil)
+	h := connectedHandler(t, light)
+	for _, body := range []string{`{"targt":"c300d"}`, `null`, `{}{}`, `{} x`, ``} {
+		if code, got := serve(t, h, apiReq("POST", "/v1/on", body)); code != 400 {
+			t.Errorf("%q: %d %+v", body, code, got)
+		}
+	}
+	if n := light.sentCount(); n != 0 {
+		t.Errorf("sent %d", n)
 	}
 }
 

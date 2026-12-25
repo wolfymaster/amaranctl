@@ -98,11 +98,7 @@ func (s *server) action(name string) http.HandlerFunc {
 
 		a := action{Name: name}
 		if r.Method == http.MethodPost {
-			var req apiRequest
-			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
-			if err == nil {
-				err = json.Unmarshal(body, &req)
-			}
+			req, err := decodeRequest(http.MaxBytesReader(w, r.Body, maxBody))
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "bad JSON: "+err.Error())
 				return
@@ -152,6 +148,24 @@ func (s *server) action(name string) http.HandlerFunc {
 		}
 		writeJSON(w, code, resp)
 	}
+}
+
+// decodeRequest reads exactly one JSON object. It is strict because a
+// misunderstood target would otherwise mean every light.
+func decodeRequest(body io.Reader) (apiRequest, error) {
+	dec := json.NewDecoder(body)
+	dec.DisallowUnknownFields()
+	var req *apiRequest // stays nil for null
+	if err := dec.Decode(&req); err != nil {
+		return apiRequest{}, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return apiRequest{}, errors.New("unexpected data after the object")
+	}
+	if req == nil {
+		return apiRequest{}, errors.New("expected an object, got null")
+	}
+	return *req, nil
 }
 
 // targeted lists the lights a valid target names, with no state yet.
