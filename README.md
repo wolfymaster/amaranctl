@@ -65,15 +65,23 @@ skip that. How fast they then are has not been measured on hardware.
 ```
 amaranctl serve              # port 7420
 amaranctl serve --port 8000
-amaranctl -v serve           # also show why it can't connect
+amaranctl -v serve           # log every connection attempt
 amaranctl -timeout 15s serve # scan longer
 ```
 
 It runs in the foreground and listens on `127.0.0.1` only. It prints its address,
 then a line each time the connection to the lights comes up or drops. It starts
 even if no light can be found, and keeps trying, waiting longer between attempts
-(up to 30 seconds); a request cuts that wait short. Press Ctrl+C to disconnect
-and stop.
+(up to 30 seconds); a request cuts that wait short. If it can't connect, it
+prints the reason once, and again after each drop. Press Ctrl+C to disconnect and
+stop.
+
+If a status query gets no reply at all, the server also replaces the connection,
+in case that is at fault. It keeps it if you asked for only some of your lights
+and a light has answered on that connection before.
+
+Nearby lights that turn out to be on another mesh are not tried again until the
+server is restarted.
 
 While the server holds the light's Bluetooth link, amaran Desktop may not be able
 to reach it.
@@ -88,6 +96,9 @@ running server.
 
 The server writes its port to `server.json` next to `config.json`, which is how
 the other commands find it. A second server is refused, whatever its port.
+If another program has that port, commands connect by themselves, unless it
+accepts connections and never answers. They then fail with an error that says
+how to change the port in `server.json`.
 
 `setup` refuses to run while the server is up. `lights` and `scan` run as usual.
 
