@@ -145,7 +145,7 @@ func TestRequestNotAppliedAfterDeadline(t *testing.T) {
 	}
 }
 
-// A request that runs out of time between steps doesn't go on to the next.
+// A request that runs out of time before its first step sends nothing.
 func TestNoStepAfterDeadline(t *testing.T) {
 	light := newFakeLink(nil)
 	m := startManager(t, dialer(light))
@@ -157,6 +157,94 @@ func TestNoStepAfterDeadline(t *testing.T) {
 	})
 	if !errors.Is(err, errBusy) || light.sentCount() != 0 {
 		t.Errorf("err %v sent %d", err, light.sentCount())
+	}
+}
+
+// Once a request has started on the light, it finishes: running out of time
+// doesn't stop a later step while the link is up.
+func TestLaterStepRunsAfterDeadline(t *testing.T) {
+	light := newFakeLink(nil)
+	m := startManager(t, dialer(light))
+	waitFor(t, "link", m.connected)
+	ctx, cancel := context.WithCancel(context.Background())
+	err := m.request(ctx, func(do stepFunc) error {
+		if err := sendOne(do); err != nil {
+			return err
+		}
+		cancel()
+		return sendOne(do)
+	})
+	if err != nil || light.sentCount() != 2*sendRepeats {
+		t.Errorf("err %v sent %d", err, light.sentCount())
+	}
+}
+
+// The idle check must not keep run from redialling when a request is the one
+// that discards the dead link.
+func TestDropDuringLongStep(t *testing.T) {
+	first, second := newFakeLink(nil), newFakeLink(nil)
+	m := startManager(t, dialer(first, second))
+	waitFor(t, "link", m.connected)
+	start := time.Now()
+	err := m.request(within(5*time.Second), func(do stepFunc) error {
+		return do(func(l link) error {
+			if l == link(first) {
+				first.kill()
+				time.Sleep(idlePoll + 200*time.Millisecond)
+				return errLinkDropped
+			}
+			return sendOn(l, oneCommand)
+		})
+	})
+	if err != nil || second.sentCount() == 0 {
+		t.Errorf("err %v sent %d", err, second.sentCount())
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("took %v", d)
+	}
+}
+
+// slowRetry runs a manager that backs off for an hour after a failed dial,
+// and returns once the first dial has been made.
+func slowRetry(t *testing.T, tries *atomic.Int32, dial dialFunc) *linkManager {
+	t.Helper()
+	m := newLinkManager(func() (link, error) {
+		defer tries.Add(1)
+		if tries.Load() == 0 {
+			return nil, errNoFixture
+		}
+		return dial()
+	})
+	m.backoff, m.maxBackoff = time.Hour, time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { m.run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	waitFor(t, "first dial", func() bool { return tries.Load() == 1 })
+	return m
+}
+
+func TestRequestCutsBackoffShort(t *testing.T) {
+	var tries atomic.Int32
+	light := newFakeLink(nil)
+	m := slowRetry(t, &tries, dialer(light))
+	if err := m.request(within(2*time.Second), sendOne); err != nil {
+		t.Fatal(err)
+	}
+	if light.sentCount() == 0 {
+		t.Error("nothing sent")
+	}
+}
+
+func TestOneEarlyDialPerRequest(t *testing.T) {
+	var tries atomic.Int32
+	m := slowRetry(t, &tries, dialer())
+	err := m.request(within(100*time.Millisecond), sendOne)
+	if !errors.Is(err, errNoLink) {
+		t.Errorf("err %v", err)
+	}
+	if n := tries.Load(); n != 2 {
+		t.Errorf("dialled %d times", n)
 	}
 }
 

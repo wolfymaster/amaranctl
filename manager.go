@@ -32,6 +32,7 @@ type linkManager struct {
 
 	turn    chan struct{} // holds one value while the turn is taken
 	lost    chan struct{} // tells run the link was discarded
+	wake    chan struct{} // a request wants a link: dial without backing off
 	stopped chan struct{} // closed when run is told to stop
 
 	mu  sync.Mutex
@@ -46,6 +47,7 @@ func newLinkManager(dial dialFunc) *linkManager {
 		maxBackoff: 30 * time.Second,
 		turn:       make(chan struct{}, 1),
 		lost:       make(chan struct{}, 1),
+		wake:       make(chan struct{}, 1),
 		stopped:    make(chan struct{}),
 		up:         make(chan struct{}),
 	}
@@ -57,11 +59,16 @@ func (m *linkManager) run(ctx context.Context) {
 	defer m.stop()
 	delay := m.backoff
 	for ctx.Err() == nil {
+		select {
+		case <-m.wake: // this dial serves whoever asked before it
+		default:
+		}
 		l, err := m.dial()
 		if err != nil {
 			debugf("connect: %v (next try in %s)", err, delay)
 			select {
 			case <-ctx.Done():
+			case <-m.wake:
 			case <-time.After(delay):
 			}
 			delay = min(2*delay, m.maxBackoff)
@@ -93,6 +100,8 @@ func (m *linkManager) watch(ctx context.Context, l link) {
 		}
 		select {
 		case <-ctx.Done():
+			return
+		case <-m.lost: // the request holding the turn discarded it
 			return
 		case m.turn <- struct{}{}:
 		}
@@ -146,10 +155,16 @@ func (m *linkManager) tooLate() error {
 	return errNoLink
 }
 
-// wait returns the link, waiting for one until ctx ends. It never returns a
-// link once ctx has ended, so nothing is applied late. The caller holds the
-// turn.
-func (m *linkManager) wait(ctx context.Context) (link, error) {
+// pending is what one request's steps share. The request holds the turn.
+type pending struct {
+	ctx     context.Context
+	started bool // a step has run
+	woke    bool // it has cut the backoff short once
+}
+
+// wait returns the link, waiting for one until the request's ctx ends. With
+// onTime set it also refuses a link that is already up once ctx has ended.
+func (m *linkManager) wait(p *pending, onTime bool) (link, error) {
 	for {
 		l, up := m.current()
 		select {
@@ -157,15 +172,23 @@ func (m *linkManager) wait(ctx context.Context) (link, error) {
 			return nil, errNoLink
 		default:
 		}
-		if ctx.Err() != nil {
+		late := p.ctx.Err() != nil
+		if l != nil && !(onTime && late) {
+			return l, nil
+		}
+		if late {
 			return nil, m.tooLate()
 		}
-		if l != nil {
-			return l, nil
+		if !p.woke {
+			p.woke = true
+			select {
+			case m.wake <- struct{}{}:
+			default:
+			}
 		}
 		select {
 		case <-up:
-		case <-ctx.Done():
+		case <-p.ctx.Done():
 		case <-m.stopped:
 		}
 	}
@@ -183,23 +206,29 @@ func (m *linkManager) request(ctx context.Context, fn func(do stepFunc) error) e
 	if ctx.Err() != nil {
 		return m.tooLate()
 	}
-	return fn(func(step func(link) error) error { return m.do(ctx, step) })
+	p := &pending{ctx: ctx}
+	return fn(func(step func(link) error) error { return m.do(p, step) })
 }
 
 // do runs step on the link. If it fails, the link is replaced and step runs
-// once more.
-func (m *linkManager) do(ctx context.Context, step func(link) error) error {
-	l, err := m.wait(ctx)
+// once more, if that can be done before ctx ends.
+//
+// A request whose ctx has ended must not start acting on the lights, so its
+// first step is refused. Once it has started, later steps run if the link is
+// up, so that it isn't left half done.
+func (m *linkManager) do(p *pending, step func(link) error) error {
+	l, err := m.wait(p, !p.started)
 	if err != nil {
 		return err
 	}
+	p.started = true
 	first := step(l)
 	if first == nil {
 		return nil
 	}
 	debugf("retrying on a new link: %v", first)
 	m.discard(l)
-	if l, err = m.wait(ctx); err != nil {
+	if l, err = m.wait(p, true); err != nil {
 		return fmt.Errorf("%w: %w", errNoLink, first)
 	}
 	if err := step(l); err != nil {
